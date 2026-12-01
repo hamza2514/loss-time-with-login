@@ -10,6 +10,8 @@ import streamlit_authenticator as stauth
 import psycopg2
 import psycopg2.pool
 import pandas as pd
+import numpy as np
+from copy import copy
 from datetime import date, datetime, timezone, timedelta
 import plotly.express as px
 import plotly.graph_objects as go
@@ -56,6 +58,8 @@ CATEGORIES = [
     "Changeover Time",
     "Technical Issue",
     "Line Discipline",
+    "HR Issue",
+    "Plan Change Issues",
     "Other",
 ]
 
@@ -228,6 +232,11 @@ ALTER TABLE loss_time ADD COLUMN IF NOT EXISTS workstations_affected REAL;
 ALTER TABLE loss_time ADD COLUMN IF NOT EXISTS unit TEXT DEFAULT 'AM-4CT2';
 CREATE TABLE IF NOT EXISTS units (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS lines (id SERIAL PRIMARY KEY, unit TEXT NOT NULL, name TEXT NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE, UNIQUE (unit, name));
+ALTER TABLE lines ADD COLUMN IF NOT EXISTS line_type TEXT;
+ALTER TABLE lines ADD COLUMN IF NOT EXISTS line_key TEXT;
+CREATE TABLE IF NOT EXISTS daily_report (unit TEXT NOT NULL, entry_date TEXT NOT NULL, line TEXT NOT NULL, style TEXT, brand TEXT,
+    sam REAL, wip REAL, workstations REAL, ot_mts REAL, achieved_target REAL, remarks TEXT, recorded_by TEXT, updated_at TEXT,
+    PRIMARY KEY (unit, entry_date, line));
 CREATE TABLE IF NOT EXISTS app_users (username TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'viewer', units TEXT[] NOT NULL DEFAULT '{}', active BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT);
@@ -451,7 +460,7 @@ def _load_config():
                        'password', password_hash, 'role', role, 'units', to_json(units), 'active', active)
                        ORDER BY (role <> 'admin'), role, username) FROM app_users), '[]'::json),
           COALESCE((SELECT json_agg(json_build_object('name', name, 'active', active) ORDER BY id) FROM units), '[]'::json),
-          COALESCE((SELECT json_agg(json_build_object('unit', unit, 'name', name, 'active', active) ORDER BY id) FROM lines), '[]'::json)
+          COALESCE((SELECT json_agg(json_build_object('unit', unit, 'name', name, 'active', active, 'line_type', line_type, 'line_key', line_key) ORDER BY id) FROM lines), '[]'::json)
         """
     )[0]
     return {"users": row[0], "units": row[1], "lines": row[2]}
@@ -753,14 +762,296 @@ def render_admin():
             st.caption("Deactivated lines disappear from the entry forms but stay in dashboards and records.")
             if not unit_lines:
                 st.info("No lines yet for this unit.")
+            st.caption("**Line type** sets the line capacity (Single 1000, Hanger/Moduler 1500, Double 2000) in the daily report. "
+                       "**Key** is the text shown in the Excel's Key column — leave blank to use Unit + Line + Type.")
             for l in unit_lines:
-                r1, r2, r3 = st.columns([3, 2, 2])
+                r1, r2, r3, r4, r5, r6 = st.columns([2, 1.3, 2, 2.6, 1, 1.5])
                 r1.markdown(f"**{l['name']}**")
                 r2.markdown("🟢 Active" if l["active"] else "⛔ Inactive")
-                if r3.button("Deactivate" if l["active"] else "Reactivate", key=f"lt_{sel_unit}_{l['name']}"):
+                _types = ["— not set —"] + LINE_TYPES
+                _cur = l.get("line_type") if l.get("line_type") in LINE_TYPES else "— not set —"
+                new_type = r3.selectbox("Line type", _types, index=_types.index(_cur), key=f"ltype_{sel_unit}_{l['name']}",
+                                        label_visibility="collapsed")
+                new_key = r4.text_input("Key", value=l.get("line_key") or "", key=f"lkey_{sel_unit}_{l['name']}",
+                                        placeholder=default_key(sel_unit, l["name"], None if _cur == "— not set —" else _cur),
+                                        label_visibility="collapsed")
+                if r5.button("Save", key=f"lsave_{sel_unit}_{l['name']}"):
+                    set_line_meta(sel_unit, l["name"], None if new_type == "— not set —" else new_type, new_key)
+                    _flash("ok", f"Saved line type / key for '{l['name']}'.")
+                    st.rerun()
+                if r6.button("Deactivate" if l["active"] else "Reactivate", key=f"lt_{sel_unit}_{l['name']}"):
                     set_line_active(sel_unit, l["name"], not l["active"])
                     _flash("ok", f"'{l['name']}' {'deactivated' if l['active'] else 'reactivated'}.")
                     st.rerun()
+
+
+# ----------------------------------------------------------------------------
+# DAILY PRODUCTION REPORT  ("Sewing Lost Reasons" sheet): data, formulas, Excel export
+# Reasons are NOT re-entered here — they come from the loss-time records already
+# logged in the app. This section only stores the daily production figures per line.
+# ----------------------------------------------------------------------------
+LINE_TYPES = ["Single (Contract)", "Single", "Hanger", "Moduler", "Double"]
+LINE_CAPACITY = {"Single (Contract)": 1000, "Single": 1000, "Hanger": 1500, "Moduler": 1500, "Double": 2000}
+WIP_LIMITS = {1000: (1800, 2000), 1500: (2800, 3000), 2000: (3800, 4000)}   # (Low below, Moderate below)
+SHEET_TEMPLATE = "sewing_template.xlsx"
+SHEET_NAME = "Sewing Lost Reasons"
+# category -> (reason column, Mts column, % column) in the sheet. "Line Loss" (AU:AW) stays blank.
+REASON_COLS = {
+    "Trim Issues / Fabric Issue": ("W", "X", "Y"),
+    "WIP/Feeding Issues": ("Z", "AA", "AB"),
+    "Cutting Delays": ("AC", "AD", "AE"),
+    "Quality Issue": ("AF", "AG", "AH"),
+    "Maintenance Issue": ("AI", "AJ", "AK"),
+    "Changeover Time": ("AL", "AM", "AN"),
+    "Technical Issue": ("AO", "AP", "AQ"),
+    "Line Discipline": ("AR", "AS", "AT"),
+    "HR Issue": ("BA", "BB", "BC"),
+    "Plan Change Issues": ("BD", "BE", "BF"),
+    "Other": ("BG", "BH", "BI"),
+}
+DAILY_FIELDS = ["style", "brand", "sam", "wip", "workstations", "ot_mts", "achieved_target", "remarks"]
+
+
+def unit_label(unit):
+    """The sheet shows the unit without the 'AM-' prefix (AM-4CT2 -> 4CT2)."""
+    return re.sub(r"^AM-", "", unit or "")
+
+
+def line_type_map(unit):
+    return {l["name"]: l.get("line_type") for l in load_lines() if l["unit"] == unit}
+
+
+def line_key_map(unit):
+    return {l["name"]: l.get("line_key") for l in load_lines() if l["unit"] == unit}
+
+
+def default_key(unit, line, ltype):
+    return f"{unit_label(unit)}{line}{(ltype or '').upper()}"
+
+
+def _natural(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
+
+
+def set_line_meta(unit, name, line_type, line_key):
+    db_run("UPDATE lines SET line_type=%s, line_key=%s WHERE unit=%s AND name=%s",
+           (line_type or None, (line_key or "").strip() or None, unit, name))
+    clear_admin_caches()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_daily(unit):
+    conn = get_conn()
+    try:
+        df = pd.read_sql_query(
+            "SELECT * FROM daily_report WHERE unit = %s ORDER BY entry_date, line", conn, params=(unit,),
+        )
+    finally:
+        release_conn(conn)
+    return df
+
+
+def save_daily(unit, entry_date, rows, recorded_by):
+    """rows: list of dicts (line + DAILY_FIELDS). A row with every field blank deletes that line's
+    record for the date; otherwise it is inserted or overwritten (so it stays editable)."""
+    now = now_pkt().isoformat(timespec="seconds")
+
+    def work(cur):
+        for r in rows:
+            if all(r[f] is None for f in DAILY_FIELDS):
+                cur.execute("DELETE FROM daily_report WHERE unit=%s AND entry_date=%s AND line=%s",
+                            (unit, entry_date, r["line"]))
+            else:
+                cur.execute(
+                    "INSERT INTO daily_report (unit, entry_date, line, style, brand, sam, wip, workstations, "
+                    "ot_mts, achieved_target, remarks, recorded_by, updated_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "ON CONFLICT (unit, entry_date, line) DO UPDATE SET style=EXCLUDED.style, brand=EXCLUDED.brand, "
+                    "sam=EXCLUDED.sam, wip=EXCLUDED.wip, workstations=EXCLUDED.workstations, ot_mts=EXCLUDED.ot_mts, "
+                    "achieved_target=EXCLUDED.achieved_target, remarks=EXCLUDED.remarks, "
+                    "recorded_by=EXCLUDED.recorded_by, updated_at=EXCLUDED.updated_at",
+                    (unit, entry_date, r["line"], r["style"], r["brand"], r["sam"], r["wip"], r["workstations"],
+                     r["ot_mts"], r["achieved_target"], r["remarks"], recorded_by, now),
+                )
+    _db_exec(work)
+    load_daily.clear()
+
+
+def compute_metrics(d):
+    """The sheet's formulas, vectorised. Input columns: line_type, sam, wip, workstations, ot_mts,
+    achieved_target, explained (sum of reason Mts for that line/day).
+    O = WS*480+OT | P = O*0.8 | Q = Achieved*SAM | R = max(P-Q,0) | S = Q/O
+    T = O/SAM*0.75 | AX = max(R - reasons, 0) | AY = AX/SAM | AZ = AX/O"""
+    o = d.copy()
+    for c in ("sam", "wip", "workstations", "ot_mts", "achieved_target", "explained"):
+        o[c] = pd.to_numeric(o[c], errors="coerce") if c in o.columns else np.nan
+    o["explained"] = o["explained"].fillna(0)
+    o["allowed"] = o["workstations"].fillna(0) * 480 + o["ot_mts"].fillna(0)
+    o["plan"] = o["allowed"] * 0.8
+    o["earned"] = o["achieved_target"].fillna(0) * o["sam"].fillna(0)
+    o["lost"] = (o["plan"] - o["earned"]).clip(lower=0)
+    o["effi"] = (o["earned"] / o["allowed"].replace(0, np.nan)).fillna(0)
+    o["capacity"] = o["line_type"].map(LINE_CAPACITY)
+    o["cap8"] = o["allowed"] / o["sam"].replace(0, np.nan) * 0.75
+
+    def wip_status(cap, wip):
+        if cap not in WIP_LIMITS or pd.isna(wip):
+            return ""
+        low, mod = WIP_LIMITS[cap]
+        return "Low WIP" if wip < low else ("Moderate WIP" if wip < mod else "WIP Maintain")
+
+    o["wip_status"] = [wip_status(c, w) for c, w in zip(o["capacity"], o["wip"])]
+    o["line_lost"] = (o["lost"] - o["explained"]).clip(lower=0)
+    o["lost_pcs"] = (o["line_lost"] / o["sam"].replace(0, np.nan)).fillna(0)
+    o["line_lost_pct"] = o["line_lost"] / o["allowed"].replace(0, np.nan)
+    # A line-day counts only once Work Stations, SAM and Achieved Target are in
+    # (otherwise a half-filled day would look like 0% efficiency).
+    o["complete"] = (o["workstations"].notna() & (o["sam"] > 0) & o["achieved_target"].notna() & (o["allowed"] > 0))
+    return o
+
+
+def loss_by_line_day(loss_closed):
+    """(date, line, category) -> (reasons joined with ' and ', total Mts)."""
+    out = {}
+    if loss_closed.empty:
+        return out
+    for (d, ln, cat), g in loss_closed.sort_values("id").groupby(["entry_date", "line", "category"]):
+        reasons = []
+        for r in g["reason"]:
+            r = (r or "").strip()
+            if r and r not in reasons:
+                reasons.append(r)
+        out[(d, ln, cat)] = (" and ".join(reasons), float(g["minutes"].fillna(0).sum()))
+    return out
+
+
+def _clean(v):
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return None
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        v = float(v)
+        return int(v) if v.is_integer() else round(v, 2)
+    return v
+
+
+def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
+    """Fills the cleaned copy of the 'Sewing Lost Reasons' sheet with live Excel formulas.
+    One row per date x line (lines that have production data and/or logged losses)."""
+    from openpyxl import load_workbook
+    from openpyxl.styles.cell_style import StyleArray
+
+    s_iso, e_iso = start_d.isoformat(), end_d.isoformat()
+    ld = loss_closed[(loss_closed["entry_date"] >= s_iso) & (loss_closed["entry_date"] <= e_iso)]
+    dd = daily[(daily["entry_date"] >= s_iso) & (daily["entry_date"] <= e_iso)]
+    daily_rows = {(r["entry_date"], r["line"]): r for r in dd.to_dict("records")}
+    reasons = loss_by_line_day(ld)
+    keys = set(daily_rows) | {(d, ln) for (d, ln, _c) in reasons}
+    if not keys:
+        return None
+    keys = sorted(keys, key=lambda k: (k[0], _natural(k[1])))
+    cfg = {l["name"]: l for l in lines_cfg if l["unit"] == unit}
+
+    path = SHEET_TEMPLATE if os.path.exists(SHEET_TEMPLATE) else os.path.join(os.path.dirname(os.path.abspath(__file__)), SHEET_TEMPLATE)
+    wb = load_workbook(path)
+    ws = wb[SHEET_NAME] if SHEET_NAME in wb.sheetnames else wb.active
+    NCOL = 62  # A..BJ
+
+    def style_row(r):
+        return [copy(ws.cell(r, c)._style) for c in range(1, NCOL + 1)]
+    st_first, st_mid, st_second_last, st_last = style_row(6), style_row(7), style_row(11), style_row(12)
+    for row in ws.iter_rows(min_row=6, max_row=ws.max_row):
+        for cell in row:
+            cell.value = None
+            cell._style = StyleArray()
+    for r in list(ws.row_dimensions.keys()):
+        if r >= 6:
+            del ws.row_dimensions[r]
+
+    n = len(keys)
+    last_row = 5 + n
+    widths = {k: (v.width or 10) for k, v in ws.column_dimensions.items()}
+    text_cols = ["I", "W", "Z", "AC", "AF", "AI", "AL", "AO", "AR", "AU", "BA", "BD", "BG", "BJ"]
+    M_COLS = [v[1] for v in REASON_COLS.values()]
+
+    for i, (d, ln) in enumerate(keys):
+        r = 6 + i
+        is_last_of_day = (i == n - 1) or (keys[i + 1][0] != d)
+        is_second_last = (i + 1 < n) and (keys[i + 1][0] == d) and ((i + 2 == n) or (keys[i + 2][0] != d))
+        sty = st_first if i == 0 else (st_last if is_last_of_day else (st_second_last if is_second_last else st_mid))
+        for c in range(1, NCOL + 1):
+            ws.cell(r, c)._style = copy(sty[c - 1])
+
+        rec = daily_rows.get((d, ln), {})
+        c_ = cfg.get(ln, {})
+        ltype = c_.get("line_type")
+        key = c_.get("line_key") or default_key(unit, ln, ltype)
+
+        def put(col, v):
+            ws[f"{col}{r}"] = _clean(v)
+
+        put("A", unit_label(unit))
+        ws[f"B{r}"] = f"=D{r}"
+        ws[f"C{r}"] = f'="WK-"&WEEKNUM(D{r})'
+        ws[f"D{r}"] = datetime.strptime(d, "%Y-%m-%d")
+        put("E", ln)
+        put("F", key)
+        put("G", (ltype or "").upper() or None)
+        ws[f"H{r}"] = (f'=IF(OR(G{r}="SINGLE (CONTRACT)",G{r}="SINGLE"),1000,'
+                       f'IF(OR(G{r}="HANGER",G{r}="MODULER"),1500,IF(G{r}="DOUBLE",2000,"")))')
+        put("I", rec.get("style"))
+        put("J", rec.get("brand"))
+        put("K", rec.get("sam"))
+        put("L", rec.get("wip"))
+        put("M", rec.get("workstations"))
+        put("N", rec.get("ot_mts"))
+        put("V", rec.get("achieved_target"))
+        put("BJ", rec.get("remarks"))
+
+        explained_txt = {}
+        for cat, (rc, mc, pc) in REASON_COLS.items():
+            if (d, ln, cat) in reasons:
+                txt, mts = reasons[(d, ln, cat)]
+                put(rc, txt or None)
+                put(mc, round(mts, 1))
+                explained_txt[rc] = txt
+
+        ws_v, sam_v, ach_v = rec.get("workstations"), rec.get("sam"), rec.get("achieved_target")
+        ot_v = rec.get("ot_mts")
+        allowed = (0 if pd.isna(ws_v) else ws_v) * 480 + (0 if pd.isna(ot_v) else ot_v) if rec else 0
+        complete = bool(rec) and not pd.isna(ws_v) and not pd.isna(ach_v) and (not pd.isna(sam_v)) and sam_v > 0 and allowed > 0
+        if complete:
+            ws[f"O{r}"] = f"=M{r}*480+N{r}"
+            ws[f"P{r}"] = f"=+O{r}*0.8"
+            ws[f"Q{r}"] = f"=V{r}*K{r}"
+            ws[f"R{r}"] = f"=IF(P{r}-Q{r}<=0,0,P{r}-Q{r})"
+            ws[f"S{r}"] = f"=IFERROR(Q{r}/O{r},0)"
+            ws[f"T{r}"] = f'=IFERROR((M{r}*480+N{r})/K{r}*0.75,"")'
+            ws[f"U{r}"] = (
+                f'=IF(H{r}=1000,IF(L{r}<1800,"Low WIP",IF(L{r}<2000,"Moderate WIP","WIP Maintain")),'
+                f'IF(H{r}=1500,IF(L{r}<2800,"Low WIP",IF(L{r}<3000,"Moderate WIP","WIP Maintain")),'
+                f'IF(H{r}=2000,IF(L{r}<3800,"Low WIP",IF(L{r}<4000,"Moderate WIP","WIP Maintain")),"")))'
+            )
+            for _cat, (rc, mc, pc) in REASON_COLS.items():
+                ws[f"{pc}{r}"] = f"={mc}{r}/O{r}"
+            tot = "+".join(f"{m}{r}" for m in M_COLS)
+            ws[f"AX{r}"] = f"=IF((R{r})-({tot})<0,0,(R{r})-({tot}))"
+            ws[f"AY{r}"] = f'=IF(OR(K{r}=0,K{r}=""),0,IF(AX{r}/K{r}<=0,0,AX{r}/K{r}))'
+            ws[f"AZ{r}"] = f"=AX{r}/O{r}"
+
+        # row height: same 40pt wrapped text as the original, so tall enough for the longest cell
+        lines_needed = 2
+        for col in text_cols:
+            v = ws[f"{col}{r}"].value
+            if isinstance(v, str) and not v.startswith("="):
+                w = widths.get(col, 40)
+                lines_needed = max(lines_needed, -(-int(len(v) * 4.6) // int(w)))
+        ws.row_dimensions[r].height = min(409, 51.375 * lines_needed)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 # ----------------------------------------------------------------------------
@@ -871,10 +1162,11 @@ st_autorefresh(interval=30 * 60_000, key="global_refresh")  # refresh only every
 brand_header(unit=active_unit)
 st.markdown("<hr style='margin-top:2px; margin-bottom:10px;'>", unsafe_allow_html=True)
 
-_labels = (["📝 Data Entry"] if can_enter_data else []) + ["📊 Dashboard"] + (["⚙️ Admin"] if is_admin else [])
+_labels = (["📝 Data Entry"] if can_enter_data else []) + ["📊 Dashboard", "📈 Production Dashboard"] + (["⚙️ Admin"] if is_admin else [])
 _tabs = iter([st.container()] if len(_labels) == 1 else st.tabs(_labels))
 tab_entry = next(_tabs) if can_enter_data else None
 tab_dashboard = next(_tabs)
+tab_prod = next(_tabs)
 tab_admin = next(_tabs) if is_admin else None
 
 if is_admin:
@@ -886,14 +1178,15 @@ if is_admin:
 # tab below (entry, today's log, all records, dashboard) only ever sees/writes data
 # for that one unit, and ordinary reruns don't re-hit the database each time.
 df_all = load_data(active_unit)
+df_daily = load_daily(active_unit)
 
 # ----------------------------------------------------------------------------
 # DATA ENTRY (entry-role only)
 # ----------------------------------------------------------------------------
 if can_enter_data:
     with tab_entry:
-        sub_new, sub_ongoing, sub_today, sub_records = st.tabs(
-            ["➕ New Entry", "🔴 Ongoing Issues", "📋 Today's Log", "🗂️ All Records"]
+        sub_new, sub_ongoing, sub_today, sub_records, sub_daily = st.tabs(
+            ["➕ New Entry", "🔴 Ongoing Issues", "📋 Today's Log", "🗂️ All Records", "📆 Daily Production"]
         )
 
         # ---- Quick log: issue already resolved ----
@@ -1104,6 +1397,128 @@ if can_enter_data:
                     st.download_button("⬇️ Download as CSV", disp_all.to_csv(index=False).encode("utf-8"),
                                         file_name="loss_time_data.csv", mime="text/csv")
 
+        # ---- Daily production figures per line (Sewing Lost Reasons sheet) ----
+        with sub_daily:
+            section_header("Daily Production Data — per line", PALETTE["teal"], "📆")
+            st.caption(
+                "Enter the day's figures and **come back and correct them any time** (e.g. next day when actual data "
+                "arrives) — saving again simply overwrites that line. A line left completely blank is treated as not run. "
+                "Loss reasons are not entered here: they come from the loss-time entries already logged. "
+                "Download the full sheet from the **Production Dashboard** tab."
+            )
+            _dm = st.session_state.pop("_daily_msg", None)
+            if _dm:
+                st.success(_dm)
+            d_date = st.date_input("Report date", value=today_pkt(), format="DD-MM-YYYY", key="daily_date")
+            d_iso = d_date.isoformat()
+            lt_map = line_type_map(active_unit)
+            saved_d = df_daily[df_daily["entry_date"] == d_iso].set_index("line")
+            grid_lines = active_lines + [l for l in saved_d.index if l not in active_lines]
+            if not grid_lines:
+                st.info("No lines are set up for this unit yet. Please ask the admin to add lines.")
+            else:
+                no_type = [l for l in grid_lines if not lt_map.get(l)]
+                if no_type:
+                    st.warning("Line type not set for: " + ", ".join(no_type) +
+                               ". Ask the admin to set it in Admin → Lines (needed for line capacity and WIP status).")
+                ver_key, pre_key = f"daily_ver_{active_unit}_{d_iso}", f"daily_pre_{active_unit}_{d_iso}"
+                ver, pre = st.session_state.get(ver_key, 0), st.session_state.get(pre_key, {})
+
+                def _val(line, col):
+                    if line in saved_d.index:
+                        v = saved_d.at[line, col]
+                    else:
+                        v = pre.get(line, {}).get(col)
+                    return None if (v is None or (isinstance(v, float) and np.isnan(v))) else v
+
+                base = pd.DataFrame({
+                    "Line": grid_lines,
+                    "Style #": [_val(l, "style") for l in grid_lines],
+                    "Brand": [_val(l, "brand") for l in grid_lines],
+                    "SAM": [_val(l, "sam") for l in grid_lines],
+                    "WIP": [_val(l, "wip") for l in grid_lines],
+                    "Work Stations": [_val(l, "workstations") for l in grid_lines],
+                    "O.T Mts": [_val(l, "ot_mts") for l in grid_lines],
+                    "Achieved Target": [_val(l, "achieved_target") for l in grid_lines],
+                    "Remarks": [_val(l, "remarks") for l in grid_lines],
+                })
+                for c in ("SAM", "WIP", "Work Stations", "O.T Mts", "Achieved Target"):
+                    base[c] = pd.to_numeric(base[c], errors="coerce")
+
+                if st.button("↩️ Fill Style, Brand, SAM & Work Stations from each line's last entry", key=f"daily_copy_{d_iso}"):
+                    prev = (df_daily[df_daily["entry_date"] < d_iso].sort_values("entry_date")
+                            .groupby("line").tail(1).set_index("line"))
+                    st.session_state[pre_key] = {
+                        l: {c: prev.at[l, c] for c in ("style", "brand", "sam", "workstations")}
+                        for l in grid_lines if l in prev.index and l not in saved_d.index
+                    }
+                    st.session_state[ver_key] = ver + 1
+                    st.rerun()
+
+                edited = st.data_editor(
+                    base, key=f"daily_editor_{active_unit}_{d_iso}_{ver}", hide_index=True,
+                    use_container_width=True, num_rows="fixed", disabled=["Line"],
+                    column_config={
+                        "Style #": st.column_config.TextColumn(width="large"),
+                        "Brand": st.column_config.TextColumn(),
+                        "Remarks": st.column_config.TextColumn(width="large"),
+                        "SAM": st.column_config.NumberColumn(min_value=0.0, step=0.01, format="%.2f"),
+                        "WIP": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
+                        "Work Stations": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
+                        "O.T Mts": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
+                        "Achieved Target": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
+                    },
+                )
+
+                if st.button("💾 Save Daily Data", type="primary", use_container_width=True, key=f"daily_save_{d_iso}"):
+                    def _n(v):
+                        return None if pd.isna(v) else float(v)
+
+                    def _t(v):
+                        return None if (v is None or pd.isna(v) or not str(v).strip()) else str(v).strip()
+                    rows = [{
+                        "line": r["Line"], "style": _t(r["Style #"]), "brand": _t(r["Brand"]), "sam": _n(r["SAM"]),
+                        "wip": _n(r["WIP"]), "workstations": _n(r["Work Stations"]), "ot_mts": _n(r["O.T Mts"]),
+                        "achieved_target": _n(r["Achieved Target"]), "remarks": _t(r["Remarks"]),
+                    } for _, r in edited.iterrows()]
+                    save_daily(active_unit, d_iso, rows, display_name)
+                    st.session_state[pre_key] = {}
+                    st.session_state[ver_key] = ver + 1
+                    st.session_state["_daily_msg"] = f"Saved daily data for {fmt_ddmmyyyy(d_iso)}."
+                    st.rerun()
+
+                # live preview of the sheet's formulas for what is currently in the grid
+                section_header("Calculated (as per the sheet's formulas)", PALETTE["sky"], "🧮")
+                closed_now = df_all[df_all["status"] == "closed"]
+                exp_day = closed_now[closed_now["entry_date"] == d_iso].groupby("line")["minutes"].sum()
+                pv = pd.DataFrame({
+                    "line": edited["Line"], "sam": edited["SAM"], "wip": edited["WIP"],
+                    "workstations": edited["Work Stations"], "ot_mts": edited["O.T Mts"],
+                    "achieved_target": edited["Achieved Target"],
+                })
+                pv["line_type"] = pv["line"].map(lt_map)
+                pv["explained"] = pv["line"].map(exp_day).fillna(0)
+                pm_ = compute_metrics(pv)
+                show = pd.DataFrame({"Line": pm_["line"]})
+                done = pm_["complete"]
+
+                def _f(col, fmt):
+                    return [fmt(v) if ok and pd.notna(v) else "" for v, ok in zip(pm_[col], done)]
+                show["Line Capacity"] = [f"{int(v)}" if pd.notna(v) else "" for v in pm_["capacity"]]
+                show["Allowed Mts"] = _f("allowed", lambda v: f"{v:,.0f}")
+                show["Plan Mts"] = _f("plan", lambda v: f"{v:,.0f}")
+                show["Earned Mts"] = _f("earned", lambda v: f"{v:,.0f}")
+                show["Total Lost Mts"] = _f("lost", lambda v: f"{v:,.0f}")
+                show["Effi %"] = _f("effi", lambda v: f"{v * 100:.1f}%")
+                show["WIP Status"] = [s if ok else "" for s, ok in zip(pm_["wip_status"], done)]
+                show["Reasons Mts"] = [f"{v:,.0f}" for v in pm_["explained"]]
+                show["Line Lost Minutes"] = _f("line_lost", lambda v: f"{v:,.0f}")
+                show["Lost Pcs"] = _f("lost_pcs", lambda v: f"{v:,.0f}")
+                show["Line Lost Min %"] = _f("line_lost_pct", lambda v: f"{v * 100:.1f}%")
+                st.dataframe(show, use_container_width=True, hide_index=True)
+                st.caption("A line shows calculated values once Work Stations, SAM and Achieved Target are filled in "
+                           "(this preview reflects what is in the grid now, saved or not).")
+
 # ----------------------------------------------------------------------------
 # DASHBOARD (everyone) — live alert banner + 4 charts, gentle scrolling OK
 # ----------------------------------------------------------------------------
@@ -1258,3 +1673,181 @@ with tab_dashboard:
                 )
                 st.plotly_chart(fig3, use_container_width=True)
 
+# ----------------------------------------------------------------------------
+# PRODUCTION DASHBOARD (everyone) — same chart types as the Dashboard, driven by the
+# "Sewing Lost Reasons" sheet formulas (% of Allowed Mts, Efficiency, Line Lost Minutes)
+# ----------------------------------------------------------------------------
+with tab_prod:
+    lt_map_p = line_type_map(active_unit)
+    closed_p = df_all[df_all["status"] == "closed"]
+    _all_dates = list(pd.to_datetime(closed_p["entry_date"]).dt.date) + list(pd.to_datetime(df_daily["entry_date"]).dt.date)
+
+    if not _all_dates:
+        st.info("No data yet. Save daily production data (Data Entry → Daily Production) and log loss-time entries to see this dashboard.")
+    else:
+        _min_d, _max_d = min(_all_dates), max(max(_all_dates), today_pkt())
+        pf1, pf2, pf3 = st.columns(3)
+        with pf1:
+            p_range = st.date_input("Filter by Date (from – to)", value=(today_pkt(), today_pkt()),
+                                    min_value=_min_d, max_value=_max_d, format="DD-MM-YYYY", key="prod_date_range")
+        with pf2:
+            p_lines = st.multiselect("Filter by Line", all_lines, key="prod_line")
+        with pf3:
+            p_cats = st.multiselect("Filter by Category (reason charts only)", CATEGORIES, key="prod_cat")
+
+        if isinstance(p_range, tuple) and len(p_range) == 2:
+            p_start, p_end = p_range
+        elif isinstance(p_range, tuple) and len(p_range) == 1:
+            p_start = p_end = p_range[0]
+        else:
+            p_start = p_end = p_range
+        ps, pe = p_start.isoformat(), p_end.isoformat()
+
+        dm = df_daily.copy()
+        dm["line_type"] = dm["line"].map(lt_map_p)
+        exp_all = closed_p.groupby(["entry_date", "line"])["minutes"].sum().rename("explained").reset_index()
+        dm = dm.merge(exp_all, on=["entry_date", "line"], how="left")
+        mm = compute_metrics(dm)
+        in_scope = (mm["entry_date"] >= ps) & (mm["entry_date"] <= pe)
+        if p_lines:
+            in_scope &= mm["line"].isin(p_lines)
+        pm = mm[in_scope & mm["complete"]]
+        n_incomplete = int((in_scope & ~mm["complete"]).sum())
+
+        lf = closed_p[(closed_p["entry_date"] >= ps) & (closed_p["entry_date"] <= pe)]
+        if p_lines:
+            lf = lf[lf["line"].isin(p_lines)]
+        keys_ok = pm[["entry_date", "line"]].drop_duplicates()
+        lf_in = lf.merge(keys_ok, on=["entry_date", "line"], how="inner")
+        _lf_keys = lf[["entry_date", "line"]].drop_duplicates()
+        n_excluded = len(_lf_keys) - len(_lf_keys.merge(keys_ok, on=["entry_date", "line"], how="inner"))
+        lf_cat = lf_in[lf_in["category"].isin(p_cats)] if p_cats else lf_in
+
+        if pm.empty:
+            st.warning("No line-days with complete production data (Work Stations, SAM and Achieved Target) in the selected range.")
+        else:
+            tot_allowed, tot_earned = pm["allowed"].sum(), pm["earned"].sum()
+            tot_lost, tot_reasons, tot_line_lost = pm["lost"].sum(), lf_in["minutes"].sum(), pm["line_lost"].sum()
+            k1, k2, k3, k4, k5 = st.columns(5)
+            with k1:
+                kpi_card("Efficiency %", f"{tot_earned / tot_allowed * 100:.1f}%", PALETTE["green"], PALETTE["teal"])
+            with k2:
+                kpi_card("Total Lost Mts", f"{tot_lost:,.0f}", PALETTE["rose"], "#e67e22")
+            with k3:
+                kpi_card("Reasons Mts", f"{tot_reasons:,.0f}", PALETTE["amber"], "#f5b041")
+            with k4:
+                kpi_card("Line Lost Minutes", f"{tot_line_lost:,.0f}", PALETTE["plum"], "#3f51b5")
+            with k5:
+                kpi_card("Line Lost Minutes %", f"{tot_line_lost / tot_allowed * 100:.1f}%", PALETTE["navy"], PALETTE["sky"])
+            note = f"Based on {len(pm)} line-day(s) with complete production data."
+            if n_incomplete:
+                note += f" {n_incomplete} line-day(s) still missing Work Stations / SAM / Achieved Target are left out."
+            if n_excluded > 0:
+                note += f" {n_excluded} line-day(s) with logged losses but no production data are not counted here (they are in the Dashboard tab)."
+            st.caption(note + " Line Lost Minutes = Total Lost Mts − Reasons Mts (not explained by any reason); % values are of Allowed Mts.")
+
+            if lf_cat.empty:
+                st.info("No loss reasons logged for these line-days / categories.")
+            else:
+                line_allowed = pm.groupby("line")["allowed"].sum()
+                r1c1, r1c2 = st.columns(2)
+                with r1c1:
+                    section_header("Line-wise Lost Minutes", PALETTE["sky"], "📶")
+                    chart_lines_p = all_lines + sorted(set(lf_cat["line"]) - set(all_lines))
+                    la = lf_cat.groupby("line")["minutes"].sum().reindex(chart_lines_p).fillna(0).reset_index()
+                    la["pct"] = la["line"].map(line_allowed).fillna(0)
+                    la["pct"] = [m / a * 100 if a else 0 for m, a in zip(la["minutes"], la["pct"])]
+                    la["label"] = [f"{m:.0f} ({p:.1f}%)" if m else "" for m, p in zip(la["minutes"], la["pct"])]
+                    figp1 = px.bar(la, x="line", y="minutes", text="label", color="line",
+                                   color_discrete_sequence=px.colors.qualitative.Set2)
+                    figp1.update_traces(marker_line_width=0, textfont_size=12)
+                    figp1.update_layout(showlegend=False, yaxis_title="Mts", xaxis_title="",
+                                        plot_bgcolor="white", paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN)
+                    st.plotly_chart(figp1, use_container_width=True)
+
+                with r1c2:
+                    section_header("Category-wise Lost Minutes", PALETTE["amber"], "🍩")
+                    ca = lf_cat.groupby("category")["minutes"].sum().sort_values(ascending=False).reset_index()
+                    ca["label"] = [f"{m:.0f} ({m / tot_allowed * 100:.1f}%)" for m in ca["minutes"]]
+                    figp2 = go.Figure(data=[go.Pie(
+                        labels=ca["category"], values=ca["minutes"], hole=0.5,
+                        marker=dict(colors=CATEGORY_COLORS, line=dict(color="#ffffff", width=2)),
+                        text=ca["label"], textinfo="text", textposition="outside", textfont_size=11,
+                        hovertemplate="%{label}<br>%{text} of Allowed Mts<extra></extra>",
+                    )])
+                    figp2.update_layout(
+                        showlegend=True, legend=dict(orientation="h", y=-0.2, font=dict(size=10)),
+                        paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN,
+                        annotations=[dict(text=f"{ca['minutes'].sum():.0f}<br>Mts", x=0.5, y=0.5, font_size=15, showarrow=False)],
+                    )
+                    st.plotly_chart(figp2, use_container_width=True)
+
+                r2c1, r2c2 = st.columns(2)
+                with r2c1:
+                    section_header("Top 5 Loss Time Reasons", PALETTE["plum"], "🏆")
+                    t5 = lf_cat.groupby("category")["minutes"].sum().sort_values(ascending=False).head(5).reset_index()
+                    t5["label"] = [f"{m:.0f} ({m / tot_allowed * 100:.1f}%)" for m in t5["minutes"]]
+                    figp3 = px.bar(t5, x="minutes", y="category", orientation="h", text="label", color="category",
+                                   color_discrete_sequence=px.colors.qualitative.Set2)
+                    figp3.update_traces(marker_line_width=0, textfont_size=12, width=0.55)
+                    figp3.update_layout(showlegend=False, yaxis_title="", xaxis_title="Mts",
+                                        plot_bgcolor="white", paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN)
+                    st.plotly_chart(figp3, use_container_width=True)
+
+                with r2c2:
+                    section_header("Pareto Chart — Loss Time Categories", PALETTE["rose"], "📊")
+                    pa = lf_cat.groupby("category")["minutes"].sum().sort_values(ascending=False).reset_index()
+                    pa["cum_pct"] = pa["minutes"].cumsum() / pa["minutes"].sum() * 100
+                    figp4 = go.Figure()
+                    figp4.add_bar(x=pa["category"], y=pa["minutes"], name="Mts Lost", width=0.5,
+                                  marker=dict(color=pa["minutes"], colorscale="Tealgrn", line=dict(width=0)),
+                                  text=pa["minutes"].round(0), textposition="outside", textfont_size=10)
+                    figp4.add_trace(go.Scatter(x=pa["category"], y=pa["cum_pct"], name="Cumulative %", yaxis="y2",
+                                               mode="lines+markers", line=dict(color=PALETTE["rose"], width=2.5),
+                                               marker=dict(size=6)))
+                    figp4.add_hline(y=80, line_dash="dot", line_color="gray", yref="y2")
+                    figp4.update_layout(
+                        yaxis=dict(title="Mts", tickfont_size=9),
+                        yaxis2=dict(title="Cum %", overlaying="y", side="right", range=[0, 110], tickfont_size=9),
+                        xaxis_tickangle=-35, xaxis_tickfont_size=9,
+                        legend=dict(orientation="h", y=1.18, font=dict(size=10)),
+                        plot_bgcolor="white", paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN,
+                    )
+                    st.plotly_chart(figp4, use_container_width=True)
+
+            with st.expander("🔎 View the calculated line-days behind these numbers"):
+                det = pm.sort_values(["entry_date", "line"])[
+                    ["entry_date", "line", "allowed", "plan", "earned", "lost", "effi", "explained", "line_lost", "line_lost_pct"]].copy()
+                det["entry_date"] = det["entry_date"].apply(fmt_ddmmyyyy)
+                det["effi"] = (det["effi"] * 100).round(1)
+                det["line_lost_pct"] = (det["line_lost_pct"] * 100).round(1)
+                for _c in ("allowed", "plan", "earned", "lost", "explained", "line_lost"):
+                    det[_c] = det[_c].round(0)
+                det = det.rename(columns={
+                    "entry_date": "Date", "line": "Line", "allowed": "Allowed Mts", "plan": "Plan Mts", "earned": "Earned Mts",
+                    "lost": "Total Lost Mts", "effi": "Effi %", "explained": "Reasons Mts",
+                    "line_lost": "Line Lost Minutes", "line_lost_pct": "Line Lost Min %",
+                })
+                st.dataframe(det, use_container_width=True, hide_index=True)
+
+        # ---- Excel export of the sheet for the chosen dates ----
+        section_header("Download the 'Sewing Lost Reasons' sheet (Excel)", PALETTE["green"], "⬇️")
+        st.caption("Uses the date range chosen above (all lines and categories). Same layout and colours as your sheet, "
+                   "with the live Excel formulas, so it keeps calculating if you edit it.")
+        _sig = (active_unit, ps, pe, len(df_daily),
+                str(df_daily["updated_at"].max()) if not df_daily.empty else "",
+                len(closed_p), int(closed_p["id"].max()) if not closed_p.empty else 0)
+        if st.button("Prepare Excel for these dates", key="prep_sheet"):
+            with st.spinner("Building the sheet…"):
+                st.session_state["sheet_file"] = (
+                    _sig, build_sewing_workbook(active_unit, p_start, p_end, closed_p, df_daily, load_lines()))
+        _sf = st.session_state.get("sheet_file")
+        if _sf and _sf[0] == _sig:
+            if _sf[1] is None:
+                st.warning("No production data or loss records fall in this date range.")
+            else:
+                st.download_button(
+                    f"⬇️ Download Sewing Lost Reasons ({fmt_ddmmyyyy(ps)} to {fmt_ddmmyyyy(pe)})", _sf[1],
+                    file_name=f"Sewing_Lost_Reasons_{unit_label(active_unit)}_{ps}_to_{pe}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
