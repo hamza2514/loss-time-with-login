@@ -237,6 +237,7 @@ ALTER TABLE lines ADD COLUMN IF NOT EXISTS line_key TEXT;
 CREATE TABLE IF NOT EXISTS daily_report (unit TEXT NOT NULL, entry_date TEXT NOT NULL, line TEXT NOT NULL, style TEXT, brand TEXT,
     sam REAL, wip REAL, workstations REAL, ot_mts REAL, achieved_target REAL, remarks TEXT, recorded_by TEXT, updated_at TEXT,
     PRIMARY KEY (unit, entry_date, line));
+ALTER TABLE daily_report ADD COLUMN IF NOT EXISTS planned_eff REAL;
 CREATE TABLE IF NOT EXISTS app_users (username TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'viewer', units TEXT[] NOT NULL DEFAULT '{}', active BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT);
@@ -809,7 +810,8 @@ REASON_COLS = {
     "Plan Change Issues": ("BD", "BE", "BF"),
     "Other": ("BG", "BH", "BI"),
 }
-DAILY_FIELDS = ["style", "brand", "sam", "wip", "workstations", "ot_mts", "achieved_target", "remarks"]
+DAILY_FIELDS = ["style", "brand", "sam", "wip", "workstations", "ot_mts", "achieved_target", "planned_eff", "remarks"]
+DEFAULT_PLANNED_EFF = 75.0   # % used when Planned Eff is left blank (the sheet's old fixed 0.75)
 
 
 def unit_label(unit):
@@ -864,14 +866,14 @@ def save_daily(unit, entry_date, rows, recorded_by):
             else:
                 cur.execute(
                     "INSERT INTO daily_report (unit, entry_date, line, style, brand, sam, wip, workstations, "
-                    "ot_mts, achieved_target, remarks, recorded_by, updated_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "ot_mts, achieved_target, planned_eff, remarks, recorded_by, updated_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                     "ON CONFLICT (unit, entry_date, line) DO UPDATE SET style=EXCLUDED.style, brand=EXCLUDED.brand, "
                     "sam=EXCLUDED.sam, wip=EXCLUDED.wip, workstations=EXCLUDED.workstations, ot_mts=EXCLUDED.ot_mts, "
-                    "achieved_target=EXCLUDED.achieved_target, remarks=EXCLUDED.remarks, "
+                    "achieved_target=EXCLUDED.achieved_target, planned_eff=EXCLUDED.planned_eff, remarks=EXCLUDED.remarks, "
                     "recorded_by=EXCLUDED.recorded_by, updated_at=EXCLUDED.updated_at",
                     (unit, entry_date, r["line"], r["style"], r["brand"], r["sam"], r["wip"], r["workstations"],
-                     r["ot_mts"], r["achieved_target"], r["remarks"], recorded_by, now),
+                     r["ot_mts"], r["achieved_target"], r["planned_eff"], r["remarks"], recorded_by, now),
                 )
     _db_exec(work)
     load_daily.clear()
@@ -880,19 +882,19 @@ def save_daily(unit, entry_date, rows, recorded_by):
 def compute_metrics(d):
     """The sheet's formulas, vectorised. Input columns: line_type, sam, wip, workstations, ot_mts,
     achieved_target, explained (sum of reason Mts for that line/day).
-    O = WS*480+OT | P = O*0.8 | Q = Achieved*SAM | R = max(P-Q,0) | S = Q/O
-    T = O/SAM*0.75 | AX = max(R - reasons, 0) | AY = AX/SAM | AZ = AX/O"""
+    O = WS*480+OT | P = O*PlannedEff% | Q = Achieved*SAM | R = max(P-Q,0) | S = Q/O
+    T = O/SAM*PlannedEff% | AX = max(R - reasons, 0) | AY = AX/SAM | AZ = AX/O"""
     o = d.copy()
-    for c in ("sam", "wip", "workstations", "ot_mts", "achieved_target", "explained"):
+    for c in ("sam", "wip", "workstations", "ot_mts", "achieved_target", "planned_eff", "explained"):
         o[c] = pd.to_numeric(o[c], errors="coerce") if c in o.columns else np.nan
     o["explained"] = o["explained"].fillna(0)
     o["allowed"] = o["workstations"].fillna(0) * 480 + o["ot_mts"].fillna(0)
-    o["plan"] = o["allowed"] * 0.8
+    o["plan"] = o["allowed"] * (o["planned_eff"].fillna(DEFAULT_PLANNED_EFF) / 100)
     o["earned"] = o["achieved_target"].fillna(0) * o["sam"].fillna(0)
     o["lost"] = (o["plan"] - o["earned"]).clip(lower=0)
     o["effi"] = (o["earned"] / o["allowed"].replace(0, np.nan)).fillna(0)
     o["capacity"] = o["line_type"].map(LINE_CAPACITY)
-    o["cap8"] = o["allowed"] / o["sam"].replace(0, np.nan) * 0.75
+    o["cap8"] = o["allowed"] / o["sam"].replace(0, np.nan) * (o["planned_eff"].fillna(DEFAULT_PLANNED_EFF) / 100)
 
     def wip_status(cap, wip):
         if cap not in WIP_LIMITS or pd.isna(wip):
@@ -1023,11 +1025,13 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
         complete = bool(rec) and not pd.isna(ws_v) and not pd.isna(ach_v) and (not pd.isna(sam_v)) and sam_v > 0 and allowed > 0
         if complete:
             ws[f"O{r}"] = f"=M{r}*480+N{r}"
-            ws[f"P{r}"] = f"=+O{r}*0.8"
+            _pe = rec.get("planned_eff")
+            _eff = round((DEFAULT_PLANNED_EFF if (_pe is None or pd.isna(_pe)) else float(_pe)) / 100, 6)
+            ws[f"P{r}"] = f"=+O{r}*{_eff:g}"
             ws[f"Q{r}"] = f"=V{r}*K{r}"
             ws[f"R{r}"] = f"=IF(P{r}-Q{r}<=0,0,P{r}-Q{r})"
             ws[f"S{r}"] = f"=IFERROR(Q{r}/O{r},0)"
-            ws[f"T{r}"] = f'=IFERROR((M{r}*480+N{r})/K{r}*0.75,"")'
+            ws[f"T{r}"] = f'=IFERROR((M{r}*480+N{r})/K{r}*{_eff:g},"")'
             ws[f"U{r}"] = (
                 f'=IF(H{r}=1000,IF(L{r}<1800,"Low WIP",IF(L{r}<2000,"Moderate WIP","WIP Maintain")),'
                 f'IF(H{r}=1500,IF(L{r}<2800,"Low WIP",IF(L{r}<3000,"Moderate WIP","WIP Maintain")),'
@@ -1403,6 +1407,7 @@ if can_enter_data:
             st.caption(
                 "Enter the day's figures and **come back and correct them any time** (e.g. next day when actual data "
                 "arrives) — saving again simply overwrites that line. A line left completely blank is treated as not run. "
+                "**Planned Eff %**: type e.g. 75 for 75% (blank = 75%); it drives 'Line Capacity As per SAM (8 Hours)'. "
                 "Loss reasons are not entered here: they come from the loss-time entries already logged. "
                 "Download the full sheet from the **Production Dashboard** tab."
             )
@@ -1440,16 +1445,17 @@ if can_enter_data:
                     "Work Stations": [_val(l, "workstations") for l in grid_lines],
                     "O.T Mts": [_val(l, "ot_mts") for l in grid_lines],
                     "Achieved Target": [_val(l, "achieved_target") for l in grid_lines],
+                    "Planned Eff %": [_val(l, "planned_eff") for l in grid_lines],
                     "Remarks": [_val(l, "remarks") for l in grid_lines],
                 })
-                for c in ("SAM", "WIP", "Work Stations", "O.T Mts", "Achieved Target"):
+                for c in ("SAM", "WIP", "Work Stations", "O.T Mts", "Achieved Target", "Planned Eff %"):
                     base[c] = pd.to_numeric(base[c], errors="coerce")
 
-                if st.button("↩️ Fill Style, Brand, SAM & Work Stations from each line's last entry", key=f"daily_copy_{d_iso}"):
+                if st.button("↩️ Fill Style, Brand, SAM, Work Stations & Planned Eff from each line's last entry", key=f"daily_copy_{d_iso}"):
                     prev = (df_daily[df_daily["entry_date"] < d_iso].sort_values("entry_date")
                             .groupby("line").tail(1).set_index("line"))
                     st.session_state[pre_key] = {
-                        l: {c: prev.at[l, c] for c in ("style", "brand", "sam", "workstations")}
+                        l: {c: prev.at[l, c] for c in ("style", "brand", "sam", "workstations", "planned_eff")}
                         for l in grid_lines if l in prev.index and l not in saved_d.index
                     }
                     st.session_state[ver_key] = ver + 1
@@ -1467,6 +1473,9 @@ if can_enter_data:
                         "Work Stations": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
                         "O.T Mts": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
                         "Achieved Target": st.column_config.NumberColumn(min_value=0, step=1, format="%.0f"),
+                        "Planned Eff %": st.column_config.NumberColumn(
+                            min_value=1, max_value=100, step=1, format="%g%%",
+                            help="Type 75 for 75%. Used for 'Line Capacity As per SAM (8 Hours)'. Blank = 75%."),
                     },
                 )
 
@@ -1479,7 +1488,8 @@ if can_enter_data:
                     rows = [{
                         "line": r["Line"], "style": _t(r["Style #"]), "brand": _t(r["Brand"]), "sam": _n(r["SAM"]),
                         "wip": _n(r["WIP"]), "workstations": _n(r["Work Stations"]), "ot_mts": _n(r["O.T Mts"]),
-                        "achieved_target": _n(r["Achieved Target"]), "remarks": _t(r["Remarks"]),
+                        "achieved_target": _n(r["Achieved Target"]), "planned_eff": _n(r["Planned Eff %"]),
+                        "remarks": _t(r["Remarks"]),
                     } for _, r in edited.iterrows()]
                     save_daily(active_unit, d_iso, rows, display_name)
                     st.session_state[pre_key] = {}
@@ -1494,7 +1504,7 @@ if can_enter_data:
                 pv = pd.DataFrame({
                     "line": edited["Line"], "sam": edited["SAM"], "wip": edited["WIP"],
                     "workstations": edited["Work Stations"], "ot_mts": edited["O.T Mts"],
-                    "achieved_target": edited["Achieved Target"],
+                    "achieved_target": edited["Achieved Target"], "planned_eff": edited["Planned Eff %"],
                 })
                 pv["line_type"] = pv["line"].map(lt_map)
                 pv["explained"] = pv["line"].map(exp_day).fillna(0)
@@ -1510,6 +1520,7 @@ if can_enter_data:
                 show["Earned Mts"] = _f("earned", lambda v: f"{v:,.0f}")
                 show["Total Lost Mts"] = _f("lost", lambda v: f"{v:,.0f}")
                 show["Effi %"] = _f("effi", lambda v: f"{v * 100:.1f}%")
+                show["Line Capacity As per SAM (8 Hours)"] = _f("cap8", lambda v: f"{v:,.0f}")
                 show["WIP Status"] = [s if ok else "" for s, ok in zip(pm_["wip_status"], done)]
                 show["Reasons Mts"] = [f"{v:,.0f}" for v in pm_["explained"]]
                 show["Line Lost Minutes"] = _f("line_lost", lambda v: f"{v:,.0f}")
