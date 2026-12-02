@@ -15,6 +15,7 @@ from copy import copy
 from datetime import date, datetime, timezone, timedelta
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from streamlit_autorefresh import st_autorefresh
 
 # ----------------------------------------------------------------------------
@@ -1059,6 +1060,198 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
 
 
 # ----------------------------------------------------------------------------
+# PRODUCTION DASHBOARD helpers (summary maths, Plotly charts, PNG export)
+# Loss minutes = reason minutes + Line Management Loss (the "Line Lost Minutes" formula).
+# ----------------------------------------------------------------------------
+LINE_MGMT_LOSS = "Line Management Loss"
+
+
+def dash_summary(mm, closed, s_iso, e_iso, line_names):
+    """Everything one side of the dashboard needs, for line-days with complete production data."""
+    pm = mm[(mm["entry_date"] >= s_iso) & (mm["entry_date"] <= e_iso) & mm["complete"]]
+    keys = pm[["entry_date", "line"]].drop_duplicates()
+    lf = closed[(closed["entry_date"] >= s_iso) & (closed["entry_date"] <= e_iso)].merge(
+        keys, on=["entry_date", "line"], how="inner")
+    lines = list(line_names) + sorted(set(pm["line"]) - set(line_names), key=_natural)
+    g_allowed, g_earned = pm.groupby("line")["allowed"].sum(), pm.groupby("line")["earned"].sum()
+    g_ll, g_reason = pm.groupby("line")["line_lost"].sum(), lf.groupby("line")["minutes"].sum()
+    loss = [float(g_reason.get(l, 0) + g_ll.get(l, 0)) for l in lines]
+    effi = [float(g_earned[l] / g_allowed[l] * 100) if g_allowed.get(l, 0) > 0 else None for l in lines]
+    tot_allowed, tot_earned = float(pm["allowed"].sum()), float(pm["earned"].sum())
+    cat_min = lf.groupby("category")["minutes"].sum()
+    extra = [c for c in cat_min.index if c not in CATEGORIES]
+    cats = pd.DataFrame({
+        "category": [LINE_MGMT_LOSS] + CATEGORIES + extra,
+        "minutes": [float(pm["line_lost"].sum())] + [float(cat_min.get(c, 0)) for c in CATEGORIES + extra],
+    }).sort_values("minutes", ascending=False, kind="mergesort").reset_index(drop=True)
+    total_loss = float(cats["minutes"].sum())
+    cats["pct"] = cats["minutes"] / tot_allowed * 100 if tot_allowed else 0.0
+    cats["cum"] = cats["minutes"].cumsum() / total_loss * 100 if total_loss else 0.0
+    return {
+        "has_data": not pm.empty, "lines": lines, "loss": loss, "effi": effi,
+        "total_loss": total_loss, "total_effi": (tot_earned / tot_allowed * 100) if tot_allowed else None,
+        "cats": cats,
+    }
+
+
+def _dash_layout(fig, height=340):
+    fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", height=height,
+                      margin=dict(t=30, b=30, l=20, r=20), font=dict(size=12))
+    return fig
+
+
+def fig_dash_lines(d):
+    x = d["lines"] + ["Total"]
+    bars = d["loss"] + [d["total_loss"]]
+    eff = d["effi"] + [d["total_effi"]]
+    mx = max(bars) if bars and max(bars) > 0 else 1
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_bar(x=x, y=bars, name="Loss minutes", marker_color=PALETTE["amber"], marker_line_width=0,
+                text=[f"{v:,.0f}" for v in bars], textposition="outside", cliponaxis=False,
+                textfont=dict(size=12), secondary_y=False)
+    fig.add_trace(go.Scatter(x=x, y=eff, name="Efficiency %", mode="lines+markers+text",
+                             text=[f"{v:.1f}%" if v is not None else "" for v in eff], textposition="top center",
+                             line=dict(color=PALETTE["green"], width=3), marker=dict(size=8),
+                             connectgaps=True, textfont=dict(size=12)), secondary_y=True)
+    fig.update_yaxes(visible=False, range=[0, mx * 2.6], secondary_y=False)
+    fig.update_yaxes(visible=False, range=[-60, 108], secondary_y=True)
+    fig.update_layout(legend=dict(orientation="h", y=-0.12, x=0.5, xanchor="center"))
+    return _dash_layout(fig)
+
+
+def fig_dash_top5(d):
+    t5 = d["cats"].head(5)
+    fig = go.Figure(go.Bar(
+        x=t5["minutes"], y=t5["category"], orientation="h", marker_color=PALETTE["plum"], marker_line_width=0,
+        text=[f"{p:.1f}%, {m:,.0f}" for p, m in zip(t5["pct"], t5["minutes"])], textposition="outside",
+        cliponaxis=False, width=0.55,
+    ))
+    mx = float(t5["minutes"].max()) if len(t5) and t5["minutes"].max() > 0 else 1
+    fig.update_xaxes(visible=False, range=[0, mx * 1.35])
+    fig.update_yaxes(autorange="reversed", title="")
+    return _dash_layout(fig)
+
+
+def fig_dash_pareto(d):
+    c = d["cats"]
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_bar(x=c["category"], y=c["minutes"], name="Loss minutes", marker_color=PALETTE["sky"], marker_line_width=0,
+                text=[f"{v:,.0f}" for v in c["minutes"]], textposition="outside", cliponaxis=False, secondary_y=False)
+    fig.add_trace(go.Scatter(x=c["category"], y=c["cum"], name="Cumulative %", mode="lines+markers",
+                             line=dict(color=PALETTE["rose"], width=2.5), marker=dict(size=6)), secondary_y=True)
+    mx = float(c["minutes"].max()) if len(c) and c["minutes"].max() > 0 else 1
+    fig.update_yaxes(title="Minutes", range=[0, mx * 1.15], secondary_y=False)
+    fig.update_yaxes(range=[0, 100], tickvals=[0, 20, 40, 60, 80, 100], ticktext=["0%", "20%", "40%", "60%", "80%", "100%"],
+                     showgrid=False, secondary_y=True)
+    fig.update_xaxes(tickangle=-40, tickfont_size=10)
+    fig.update_layout(legend=dict(orientation="h", y=1.12, x=0.5, xanchor="center"))
+    return _dash_layout(fig, 380)
+
+
+def render_dash_side(d, side):
+    """One half of the dashboard on screen: two KPI boxes + three charts."""
+    k1, k2 = st.columns(2)
+    with k1:
+        kpi_card("Efficiency", f"{d['total_effi']:.1f}%" if d["total_effi"] is not None else "–",
+                 PALETTE["green"], PALETTE["teal"])
+    with k2:
+        kpi_card("Total Loss Minutes", f"{d['total_loss']:,.0f}" if d["has_data"] else "–",
+                 PALETTE["rose"], "#e67e22")
+    section_header("Line-wise Loss Minutes & Efficiency", PALETTE["amber"], "📶")
+    st.plotly_chart(fig_dash_lines(d), use_container_width=True, key=f"dash_{side}_lines")
+    section_header("Top 5 Loss Time Reasons", PALETTE["plum"], "🏆")
+    st.plotly_chart(fig_dash_top5(d), use_container_width=True, key=f"dash_{side}_top5")
+    section_header("Lost Minutes Pareto Chart", PALETTE["rose"], "📊")
+    st.plotly_chart(fig_dash_pareto(d), use_container_width=True, key=f"dash_{side}_pareto")
+
+
+def render_dashboard_png(unit, left, left_label, right, right_label):
+    """Whole dashboard as one PNG (drawn with matplotlib so it needs no browser on the server)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import FancyBboxPatch, Rectangle
+
+    NAVY, AMBER, GREEN, PLUM, SKY, ROSE, TEAL = (PALETTE[k] for k in ("navy", "amber", "green", "plum", "sky", "rose", "teal"))
+    fig = plt.figure(figsize=(16, 21), dpi=120, facecolor="white")
+    fig.add_artist(Rectangle((0, 0.955), 1, 0.045, transform=fig.transFigure, color=NAVY))
+    fig.text(0.5, 0.9775, "Sewing lost minutes dashboard", ha="center", va="center", color="white", fontsize=28, fontweight="bold")
+    fig.text(0.985, 0.9775, f"Unit: {unit}", ha="right", va="center", color="white", fontsize=13)
+
+    cols = [(0.04, left, left_label), (0.53, right, right_label)]
+    W = 0.43
+    for x0, d, label in cols:
+        fig.text(x0 + W / 2, 0.932, label, ha="center", va="center", fontsize=17, fontweight="bold", color=NAVY)
+        boxes = [("Efficiency", f"{d['total_effi']:.1f}%" if d["total_effi"] is not None else "–", GREEN),
+                 ("Total Loss Minutes", f"{d['total_loss']:,.0f}" if d["has_data"] else "–", ROSE)]
+        for i, (lab, val, colr) in enumerate(boxes):
+            bx = x0 + i * (W / 2 + 0.005)
+            fig.add_artist(FancyBboxPatch((bx, 0.868), W / 2 - 0.005, 0.045, boxstyle="round,pad=0,rounding_size=0.008",
+                                          transform=fig.transFigure, facecolor=colr, edgecolor="none"))
+            fig.text(bx + (W / 2 - 0.005) / 2, 0.9, lab.upper(), ha="center", va="center", color="white", fontsize=11, fontweight="bold")
+            fig.text(bx + (W / 2 - 0.005) / 2, 0.8795, val, ha="center", va="center", color="white", fontsize=22, fontweight="bold")
+
+        def title(y, text, colr):
+            fig.text(x0, y, text, ha="left", va="bottom", fontsize=14, fontweight="bold", color=colr)
+            fig.add_artist(plt.Line2D([x0, x0 + W], [y - 0.002, y - 0.002], transform=fig.transFigure, color=colr, lw=1.5))
+
+        # 1) loss minutes + efficiency by line
+        title(0.838, "Line-wise Loss Minutes & Efficiency", AMBER)
+        ax = fig.add_axes([x0, 0.665, W, 0.158])
+        x = d["lines"] + ["Total"]; bars = d["loss"] + [d["total_loss"]]; eff = d["effi"] + [d["total_effi"]]
+        mx = max(bars) if bars and max(bars) > 0 else 1
+        ax.bar(range(len(x)), bars, color=AMBER, width=0.55)
+        for i, v in enumerate(bars):
+            ax.text(i, v + mx * 0.03, f"{v:,.0f}", ha="center", va="bottom", fontsize=10, fontweight="bold")
+        ax.set_ylim(0, mx * 2.6); ax.set_xlim(-0.6, len(x) - 0.4)
+        ax2 = ax.twinx()
+        pts = [(i, v) for i, v in enumerate(eff) if v is not None]
+        if pts:
+            ax2.plot([p[0] for p in pts], [p[1] for p in pts], color=GREEN, lw=2.8, marker="o", ms=6)
+            for i, v in pts:
+                ax2.text(i, v + 5, f"{v:.1f}%", ha="center", va="bottom", fontsize=10, fontweight="bold", color="#1b6e45")
+        ax2.set_ylim(-60, 108); ax2.axis("off")
+        ax.set_xticks(range(len(x))); ax.set_xticklabels([t.replace("Line # ", "L") if len(x) > 9 else t for t in x], fontsize=10)
+        ax.set_yticks([]); [ax.spines[s].set_visible(False) for s in ("top", "right", "left")]
+        ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=AMBER), plt.Line2D([0], [0], color=GREEN, marker="o")],
+                  labels=["Loss minutes", "Efficiency %"], loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, frameon=False, fontsize=10)
+
+        # 2) top 5 reasons
+        title(0.605, "Top 5 Loss Time Reasons", PLUM)
+        ax = fig.add_axes([x0 + 0.13, 0.43, W - 0.13, 0.15])
+        t5 = d["cats"].head(5)
+        ypos = list(range(len(t5)))[::-1]
+        ax.barh(ypos, t5["minutes"], color=PLUM, height=0.55)
+        m5 = float(t5["minutes"].max()) if len(t5) and t5["minutes"].max() > 0 else 1
+        for y, p, m in zip(ypos, t5["pct"], t5["minutes"]):
+            ax.text(m + m5 * 0.02, y, f"{p:.1f}%, {m:,.0f}", va="center", fontsize=10, fontweight="bold")
+        ax.set_xlim(0, m5 * 1.45); ax.set_yticks(ypos); ax.set_yticklabels(t5["category"], fontsize=10)
+        ax.set_xticks([]); [ax.spines[s].set_visible(False) for s in ("top", "right", "bottom")]
+
+        # 3) pareto
+        title(0.395, "Lost Minutes Pareto Chart", ROSE)
+        ax = fig.add_axes([x0 + 0.03, 0.105, W - 0.07, 0.255])
+        c = d["cats"]
+        ax.bar(range(len(c)), c["minutes"], color=SKY, width=0.6)
+        mp = float(c["minutes"].max()) if len(c) and c["minutes"].max() > 0 else 1
+        for i, v in enumerate(c["minutes"]):
+            ax.text(i, v + mp * 0.015, f"{v:,.0f}", ha="center", va="bottom", fontsize=9)
+        ax.set_ylim(0, mp * 1.15); ax.set_xlim(-0.6, len(c) - 0.4)
+        ax.set_xticks(range(len(c))); ax.set_xticklabels(c["category"], rotation=40, ha="right", fontsize=9)
+        ax.tick_params(axis="y", labelsize=9); [ax.spines[s].set_visible(False) for s in ("top",)]
+        ax.set_ylabel("Minutes", fontsize=10)
+        ax2 = ax.twinx()
+        ax2.plot(range(len(c)), c["cum"], color=ROSE, lw=2.4, marker="o", ms=5)
+        ax2.set_ylim(0, 100); ax2.set_yticks([0, 20, 40, 60, 80, 100]); ax2.set_yticklabels([f"{t}%" for t in (0, 20, 40, 60, 80, 100)], fontsize=9)
+        ax2.spines["top"].set_visible(False)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+# ----------------------------------------------------------------------------
 # AUTHENTICATION  (accounts live in the database; see Admin tab)
 # ----------------------------------------------------------------------------
 def load_cookie_cfg():
@@ -1401,6 +1594,36 @@ if can_enter_data:
                     st.download_button("⬇️ Download as CSV", disp_all.to_csv(index=False).encode("utf-8"),
                                         file_name="loss_time_data.csv", mime="text/csv")
 
+        # ---- Excel export of the "Sewing Lost Reasons" sheet ----
+        with sub_records:
+            section_header("Download the 'Sewing Lost Reasons' sheet (Excel)", PALETTE["green"], "📑")
+            x_rng = st.date_input("Select date range", value=(today_pkt().replace(day=1), today_pkt()),
+                                  format="DD-MM-YYYY", key="sheet_range")
+            if isinstance(x_rng, (tuple, list)) and len(x_rng) == 2:
+                x_start, x_end = x_rng
+            elif isinstance(x_rng, (tuple, list)) and len(x_rng) == 1:
+                x_start = x_end = x_rng[0]
+            else:
+                x_start = x_end = x_rng
+            _closed_x = df_all[df_all["status"] == "closed"]
+            _xsig = (active_unit, x_start.isoformat(), x_end.isoformat(), len(df_daily),
+                     str(df_daily["updated_at"].max()) if not df_daily.empty else "",
+                     len(_closed_x), int(_closed_x["id"].max()) if not _closed_x.empty else 0)
+            _xf = st.session_state.get("sheet_file")
+            if _xf and _xf[0] == _xsig:
+                if _xf[1] is None:
+                    st.warning("No production data or loss records in this date range.")
+                else:
+                    st.download_button(
+                        f"⬇️ Download Sewing Lost Reasons ({fmt_ddmmyyyy(x_start.isoformat())} to {fmt_ddmmyyyy(x_end.isoformat())})",
+                        _xf[1], file_name=f"Sewing_Lost_Reasons_{unit_label(active_unit)}_{x_start.isoformat()}_to_{x_end.isoformat()}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_sheet")
+            elif st.button("Prepare Excel for these dates", key="prep_sheet"):
+                with st.spinner("Building the sheet…"):
+                    st.session_state["sheet_file"] = (
+                        _xsig, build_sewing_workbook(active_unit, x_start, x_end, _closed_x, df_daily, load_lines()))
+                st.rerun()
+
         # ---- Daily production figures per line (Sewing Lost Reasons sheet) ----
         with sub_daily:
             section_header("Daily Production Data — per line", PALETTE["teal"], "📆")
@@ -1685,180 +1908,65 @@ with tab_dashboard:
                 st.plotly_chart(fig3, use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# PRODUCTION DASHBOARD (everyone) — same chart types as the Dashboard, driven by the
-# "Sewing Lost Reasons" sheet formulas (% of Allowed Mts, Efficiency, Line Lost Minutes)
+# PRODUCTION DASHBOARD (everyone)
 # ----------------------------------------------------------------------------
 with tab_prod:
-    lt_map_p = line_type_map(active_unit)
     closed_p = df_all[df_all["status"] == "closed"]
     _all_dates = list(pd.to_datetime(closed_p["entry_date"]).dt.date) + list(pd.to_datetime(df_daily["entry_date"]).dt.date)
-
     if not _all_dates:
-        st.info("No data yet. Save daily production data (Data Entry → Daily Production) and log loss-time entries to see this dashboard.")
+        st.info("No data yet.")
     else:
-        _min_d, _max_d = min(_all_dates), max(max(_all_dates), today_pkt())
-        pf1, pf2, pf3 = st.columns(3)
-        with pf1:
-            p_range = st.date_input("Filter by Date (from – to)", value=(today_pkt(), today_pkt()),
-                                    min_value=_min_d, max_value=_max_d, format="DD-MM-YYYY", key="prod_date_range")
-        with pf2:
-            p_lines = st.multiselect("Filter by Line", all_lines, key="prod_line")
-        with pf3:
-            p_cats = st.multiselect("Filter by Category (reason charts only)", CATEGORIES, key="prod_cat")
-
-        if isinstance(p_range, tuple) and len(p_range) == 2:
-            p_start, p_end = p_range
-        elif isinstance(p_range, tuple) and len(p_range) == 1:
-            p_start = p_end = p_range[0]
-        else:
-            p_start = p_end = p_range
-        ps, pe = p_start.isoformat(), p_end.isoformat()
-
+        lt_map_p = line_type_map(active_unit)
         dm = df_daily.copy()
         dm["line_type"] = dm["line"].map(lt_map_p)
         exp_all = closed_p.groupby(["entry_date", "line"])["minutes"].sum().rename("explained").reset_index()
-        dm = dm.merge(exp_all, on=["entry_date", "line"], how="left")
-        mm = compute_metrics(dm)
-        in_scope = (mm["entry_date"] >= ps) & (mm["entry_date"] <= pe)
-        if p_lines:
-            in_scope &= mm["line"].isin(p_lines)
-        pm = mm[in_scope & mm["complete"]]
-        n_incomplete = int((in_scope & ~mm["complete"]).sum())
+        mm = compute_metrics(dm.merge(exp_all, on=["entry_date", "line"], how="left"))
 
-        lf = closed_p[(closed_p["entry_date"] >= ps) & (closed_p["entry_date"] <= pe)]
-        if p_lines:
-            lf = lf[lf["line"].isin(p_lines)]
-        keys_ok = pm[["entry_date", "line"]].drop_duplicates()
-        lf_in = lf.merge(keys_ok, on=["entry_date", "line"], how="inner")
-        _lf_keys = lf[["entry_date", "line"]].drop_duplicates()
-        n_excluded = len(_lf_keys) - len(_lf_keys.merge(keys_ok, on=["entry_date", "line"], how="inner"))
-        lf_cat = lf_in[lf_in["category"].isin(p_cats)] if p_cats else lf_in
-
-        if pm.empty:
-            st.warning("No line-days with complete production data (Work Stations, SAM and Achieved Target) in the selected range.")
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,{PALETTE['navy']},{PALETTE['teal']});color:#fff;"
+            "text-align:center;font-size:26px;font-weight:800;padding:12px 8px;border-radius:12px;"
+            "margin-bottom:10px;'>Sewing lost minutes dashboard</div>",
+            unsafe_allow_html=True,
+        )
+        _min_d, _max_d = min(_all_dates), max(max(_all_dates), today_pkt())
+        _today = today_pkt()
+        cL, cR = st.columns(2, gap="large")
+        with cL:
+            one_d = st.date_input("Date", value=_today, min_value=_min_d, max_value=_max_d,
+                                  format="DD-MM-YYYY", key="prod_one_date")
+        with cR:
+            rng = st.date_input("Date range", value=(max(_today.replace(day=1), _min_d), _today), min_value=_min_d,
+                                max_value=_max_d, format="DD-MM-YYYY", key="prod_range")
+        if isinstance(rng, (tuple, list)) and len(rng) == 2:
+            r_start, r_end = rng
+        elif isinstance(rng, (tuple, list)) and len(rng) == 1:
+            r_start = r_end = rng[0]
         else:
-            tot_allowed, tot_earned = pm["allowed"].sum(), pm["earned"].sum()
-            tot_lost, tot_reasons, tot_line_lost = pm["lost"].sum(), lf_in["minutes"].sum(), pm["line_lost"].sum()
-            k1, k2, k3, k4, k5 = st.columns(5)
-            with k1:
-                kpi_card("Efficiency %", f"{tot_earned / tot_allowed * 100:.1f}%", PALETTE["green"], PALETTE["teal"])
-            with k2:
-                kpi_card("Total Lost Mts", f"{tot_lost:,.0f}", PALETTE["rose"], "#e67e22")
-            with k3:
-                kpi_card("Reasons Mts", f"{tot_reasons:,.0f}", PALETTE["amber"], "#f5b041")
-            with k4:
-                kpi_card("Line Lost Minutes", f"{tot_line_lost:,.0f}", PALETTE["plum"], "#3f51b5")
-            with k5:
-                kpi_card("Line Lost Minutes %", f"{tot_line_lost / tot_allowed * 100:.1f}%", PALETTE["navy"], PALETTE["sky"])
-            note = f"Based on {len(pm)} line-day(s) with complete production data."
-            if n_incomplete:
-                note += f" {n_incomplete} line-day(s) still missing Work Stations / SAM / Achieved Target are left out."
-            if n_excluded > 0:
-                note += f" {n_excluded} line-day(s) with logged losses but no production data are not counted here (they are in the Dashboard tab)."
-            st.caption(note + " Line Lost Minutes = Total Lost Mts − Reasons Mts (not explained by any reason); % values are of Allowed Mts.")
+            r_start = r_end = rng
 
-            if lf_cat.empty:
-                st.info("No loss reasons logged for these line-days / categories.")
-            else:
-                line_allowed = pm.groupby("line")["allowed"].sum()
-                r1c1, r1c2 = st.columns(2)
-                with r1c1:
-                    section_header("Line-wise Lost Minutes", PALETTE["sky"], "📶")
-                    chart_lines_p = all_lines + sorted(set(lf_cat["line"]) - set(all_lines))
-                    la = lf_cat.groupby("line")["minutes"].sum().reindex(chart_lines_p).fillna(0).reset_index()
-                    la["pct"] = la["line"].map(line_allowed).fillna(0)
-                    la["pct"] = [m / a * 100 if a else 0 for m, a in zip(la["minutes"], la["pct"])]
-                    la["label"] = [f"{m:.0f} ({p:.1f}%)" if m else "" for m, p in zip(la["minutes"], la["pct"])]
-                    figp1 = px.bar(la, x="line", y="minutes", text="label", color="line",
-                                   color_discrete_sequence=px.colors.qualitative.Set2)
-                    figp1.update_traces(marker_line_width=0, textfont_size=12)
-                    figp1.update_layout(showlegend=False, yaxis_title="Mts", xaxis_title="",
-                                        plot_bgcolor="white", paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN)
-                    st.plotly_chart(figp1, use_container_width=True)
+        d_left = dash_summary(mm, closed_p, one_d.isoformat(), one_d.isoformat(), all_lines)
+        d_right = dash_summary(mm, closed_p, r_start.isoformat(), r_end.isoformat(), all_lines)
+        left_label = f"Date: {one_d.strftime('%d-%b-%Y')}"
+        right_label = f"Date range: {r_start.strftime('%d-%b-%Y')} to {r_end.strftime('%d-%b-%Y')}"
 
-                with r1c2:
-                    section_header("Category-wise Lost Minutes", PALETTE["amber"], "🍩")
-                    ca = lf_cat.groupby("category")["minutes"].sum().sort_values(ascending=False).reset_index()
-                    ca["label"] = [f"{m:.0f} ({m / tot_allowed * 100:.1f}%)" for m in ca["minutes"]]
-                    figp2 = go.Figure(data=[go.Pie(
-                        labels=ca["category"], values=ca["minutes"], hole=0.5,
-                        marker=dict(colors=CATEGORY_COLORS, line=dict(color="#ffffff", width=2)),
-                        text=ca["label"], textinfo="text", textposition="outside", textfont_size=11,
-                        hovertemplate="%{label}<br>%{text} of Allowed Mts<extra></extra>",
-                    )])
-                    figp2.update_layout(
-                        showlegend=True, legend=dict(orientation="h", y=-0.2, font=dict(size=10)),
-                        paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN,
-                        annotations=[dict(text=f"{ca['minutes'].sum():.0f}<br>Mts", x=0.5, y=0.5, font_size=15, showarrow=False)],
-                    )
-                    st.plotly_chart(figp2, use_container_width=True)
-
-                r2c1, r2c2 = st.columns(2)
-                with r2c1:
-                    section_header("Top 5 Loss Time Reasons", PALETTE["plum"], "🏆")
-                    t5 = lf_cat.groupby("category")["minutes"].sum().sort_values(ascending=False).head(5).reset_index()
-                    t5["label"] = [f"{m:.0f} ({m / tot_allowed * 100:.1f}%)" for m in t5["minutes"]]
-                    figp3 = px.bar(t5, x="minutes", y="category", orientation="h", text="label", color="category",
-                                   color_discrete_sequence=px.colors.qualitative.Set2)
-                    figp3.update_traces(marker_line_width=0, textfont_size=12, width=0.55)
-                    figp3.update_layout(showlegend=False, yaxis_title="", xaxis_title="Mts",
-                                        plot_bgcolor="white", paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN)
-                    st.plotly_chart(figp3, use_container_width=True)
-
-                with r2c2:
-                    section_header("Pareto Chart — Loss Time Categories", PALETTE["rose"], "📊")
-                    pa = lf_cat.groupby("category")["minutes"].sum().sort_values(ascending=False).reset_index()
-                    pa["cum_pct"] = pa["minutes"].cumsum() / pa["minutes"].sum() * 100
-                    figp4 = go.Figure()
-                    figp4.add_bar(x=pa["category"], y=pa["minutes"], name="Mts Lost", width=0.5,
-                                  marker=dict(color=pa["minutes"], colorscale="Tealgrn", line=dict(width=0)),
-                                  text=pa["minutes"].round(0), textposition="outside", textfont_size=10)
-                    figp4.add_trace(go.Scatter(x=pa["category"], y=pa["cum_pct"], name="Cumulative %", yaxis="y2",
-                                               mode="lines+markers", line=dict(color=PALETTE["rose"], width=2.5),
-                                               marker=dict(size=6)))
-                    figp4.add_hline(y=80, line_dash="dot", line_color="gray", yref="y2")
-                    figp4.update_layout(
-                        yaxis=dict(title="Mts", tickfont_size=9),
-                        yaxis2=dict(title="Cum %", overlaying="y", side="right", range=[0, 110], tickfont_size=9),
-                        xaxis_tickangle=-35, xaxis_tickfont_size=9,
-                        legend=dict(orientation="h", y=1.18, font=dict(size=10)),
-                        plot_bgcolor="white", paper_bgcolor="white", height=CHART_H, margin=CHART_MARGIN,
-                    )
-                    st.plotly_chart(figp4, use_container_width=True)
-
-            with st.expander("🔎 View the calculated line-days behind these numbers"):
-                det = pm.sort_values(["entry_date", "line"])[
-                    ["entry_date", "line", "allowed", "plan", "earned", "lost", "effi", "explained", "line_lost", "line_lost_pct"]].copy()
-                det["entry_date"] = det["entry_date"].apply(fmt_ddmmyyyy)
-                det["effi"] = (det["effi"] * 100).round(1)
-                det["line_lost_pct"] = (det["line_lost_pct"] * 100).round(1)
-                for _c in ("allowed", "plan", "earned", "lost", "explained", "line_lost"):
-                    det[_c] = det[_c].round(0)
-                det = det.rename(columns={
-                    "entry_date": "Date", "line": "Line", "allowed": "Allowed Mts", "plan": "Plan Mts", "earned": "Earned Mts",
-                    "lost": "Total Lost Mts", "effi": "Effi %", "explained": "Reasons Mts",
-                    "line_lost": "Line Lost Minutes", "line_lost_pct": "Line Lost Min %",
-                })
-                st.dataframe(det, use_container_width=True, hide_index=True)
-
-        # ---- Excel export of the sheet for the chosen dates ----
-        section_header("Download the 'Sewing Lost Reasons' sheet (Excel)", PALETTE["green"], "⬇️")
-        st.caption("Uses the date range chosen above (all lines and categories). Same layout and colours as your sheet, "
-                   "with the live Excel formulas, so it keeps calculating if you edit it.")
-        _sig = (active_unit, ps, pe, len(df_daily),
+        _, png_col = st.columns([4, 1.6])
+        _sig = (active_unit, one_d.isoformat(), r_start.isoformat(), r_end.isoformat(), len(df_daily),
                 str(df_daily["updated_at"].max()) if not df_daily.empty else "",
                 len(closed_p), int(closed_p["id"].max()) if not closed_p.empty else 0)
-        if st.button("Prepare Excel for these dates", key="prep_sheet"):
-            with st.spinner("Building the sheet…"):
-                st.session_state["sheet_file"] = (
-                    _sig, build_sewing_workbook(active_unit, p_start, p_end, closed_p, df_daily, load_lines()))
-        _sf = st.session_state.get("sheet_file")
-        if _sf and _sf[0] == _sig:
-            if _sf[1] is None:
-                st.warning("No production data or loss records fall in this date range.")
-            else:
-                st.download_button(
-                    f"⬇️ Download Sewing Lost Reasons ({fmt_ddmmyyyy(ps)} to {fmt_ddmmyyyy(pe)})", _sf[1],
-                    file_name=f"Sewing_Lost_Reasons_{unit_label(active_unit)}_{ps}_to_{pe}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
+        _pf = st.session_state.get("dash_png")
+        with png_col:
+            if _pf and _pf[0] == _sig:
+                st.download_button("⬇️ Download PNG", _pf[1], use_container_width=True,
+                                   file_name=f"Sewing_lost_minutes_dashboard_{unit_label(active_unit)}_{one_d.isoformat()}.png",
+                                   mime="image/png")
+            elif st.button("🖼️ Prepare PNG", use_container_width=True, key="prep_png"):
+                with st.spinner("Drawing the dashboard…"):
+                    st.session_state["dash_png"] = (_sig, render_dashboard_png(
+                        unit_label(active_unit), d_left, left_label, d_right, right_label))
+                st.rerun()
+
+        left_col, right_col = st.columns(2, gap="large")
+        with left_col:
+            render_dash_side(d_left, "left")
+        with right_col:
+            render_dash_side(d_right, "right")
