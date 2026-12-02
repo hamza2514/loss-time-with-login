@@ -1064,6 +1064,32 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
 # Loss minutes = reason minutes + Line Management Loss (the "Line Lost Minutes" formula).
 # ----------------------------------------------------------------------------
 LINE_MGMT_LOSS = "Line Management Loss"
+DASH_NAVY = "#12355b"
+DASH_BANNER = ("#0f2a4a", "#1e5f8c")
+DASH_EFF_BOX = ("#0f9d77", "#2bb673")
+DASH_LOSS_BOX = ("#d1495b", "#e9724c")
+DASH_REASON_COLORS = {          # one fixed color per reason, same in every chart
+    "Line Management Loss": "#d1495b", "Line Discipline": "#edae49", "Maintenance Issue": "#00798c",
+    "Cutting Delays": "#30638e", "Trim Issues / Fabric Issue": "#6a4c93", "WIP/Feeding Issues": "#2a9d8f",
+    "Quality Issue": "#f4845f", "Changeover Time": "#8ab17d", "Technical Issue": "#577590",
+    "HR Issue": "#b5838d", "Plan Change Issues": "#e9c46a", "Other": "#8d99ae",
+}
+
+
+def _lerp_hex(c1, c2, t):
+    a, b = [int(c1[i:i + 2], 16) for i in (1, 3, 5)], [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
+
+
+def loss_bar_colors(bars):
+    """Lines shade light -> deep orange by loss size; the last bar (Total) is navy."""
+    lines = bars[:-1]
+    mx = max(lines) if lines and max(lines) > 0 else 1
+    return [_lerp_hex("#f9d08b", "#c2410c", v / mx) for v in lines] + [DASH_NAVY]
+
+
+def reason_colors(names):
+    return [DASH_REASON_COLORS.get(n, "#8d99ae") for n in names]
 
 
 def dash_summary(mm, closed, s_iso, e_iso, line_names):
@@ -1106,13 +1132,15 @@ def fig_dash_lines(d):
     eff = d["effi"] + [d["total_effi"]]
     mx = max(bars) if bars and max(bars) > 0 else 1
     fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_bar(x=x, y=bars, name="Loss minutes", marker_color=PALETTE["amber"], marker_line_width=0,
+    fig.add_bar(x=x, y=bars, name="Loss minutes", marker_color=loss_bar_colors(bars), marker_line_width=0,
                 text=[f"{v:,.0f}" for v in bars], textposition="outside", cliponaxis=False,
-                textfont=dict(size=12), secondary_y=False)
+                textfont=dict(size=12), showlegend=False, secondary_y=False)
+    fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Loss minutes",
+                             marker=dict(size=11, symbol="square", color="#e8944a")), secondary_y=False)
     fig.add_trace(go.Scatter(x=x, y=eff, name="Efficiency %", mode="lines+markers+text",
                              text=[f"{v:.1f}%" if v is not None else "" for v in eff], textposition="top center",
-                             line=dict(color=PALETTE["green"], width=3), marker=dict(size=8),
-                             connectgaps=True, textfont=dict(size=12)), secondary_y=True)
+                             line=dict(color=DASH_NAVY, width=3), marker=dict(size=9, color=DASH_NAVY, line=dict(color="white", width=2)),
+                             connectgaps=True, textfont=dict(size=12, color=DASH_NAVY)), secondary_y=True)
     fig.update_yaxes(visible=False, range=[0, mx * 2.6], secondary_y=False)
     fig.update_yaxes(visible=False, range=[-60, 108], secondary_y=True)
     fig.update_layout(legend=dict(orientation="h", y=-0.12, x=0.5, xanchor="center"))
@@ -1122,7 +1150,7 @@ def fig_dash_lines(d):
 def fig_dash_top5(d):
     t5 = d["cats"].head(5)
     fig = go.Figure(go.Bar(
-        x=t5["minutes"], y=t5["category"], orientation="h", marker_color=PALETTE["plum"], marker_line_width=0,
+        x=t5["minutes"], y=t5["category"], orientation="h", marker_color=reason_colors(t5["category"]), marker_line_width=0,
         text=[f"{p:.1f}%, {m:,.0f}" for p, m in zip(t5["pct"], t5["minutes"])], textposition="outside",
         cliponaxis=False, width=0.55,
     ))
@@ -1135,10 +1163,14 @@ def fig_dash_top5(d):
 def fig_dash_pareto(d):
     c = d["cats"]
     fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_bar(x=c["category"], y=c["minutes"], name="Loss minutes", marker_color=PALETTE["sky"], marker_line_width=0,
-                text=[f"{v:,.0f}" for v in c["minutes"]], textposition="outside", cliponaxis=False, secondary_y=False)
+    fig.add_bar(x=c["category"], y=c["minutes"], name="Loss minutes", marker_color=reason_colors(c["category"]),
+                marker_line_width=0, text=[f"{v:,.0f}" for v in c["minutes"]], textposition="outside",
+                cliponaxis=False, showlegend=False, secondary_y=False)
+    fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Loss minutes",
+                             marker=dict(size=11, symbol="square", color="#8d99ae")), secondary_y=False)
     fig.add_trace(go.Scatter(x=c["category"], y=c["cum"], name="Cumulative %", mode="lines+markers",
-                             line=dict(color=PALETTE["rose"], width=2.5), marker=dict(size=6)), secondary_y=True)
+                             line=dict(color=DASH_NAVY, width=2.5),
+                             marker=dict(size=7, color=DASH_NAVY, line=dict(color="white", width=1.5))), secondary_y=True)
     mx = float(c["minutes"].max()) if len(c) and c["minutes"].max() > 0 else 1
     fig.update_yaxes(title="Minutes", range=[0, mx * 1.15], secondary_y=False)
     fig.update_yaxes(range=[0, 100], tickvals=[0, 20, 40, 60, 80, 100], ticktext=["0%", "20%", "40%", "60%", "80%", "100%"],
@@ -1152,16 +1184,14 @@ def render_dash_side(d, side):
     """One half of the dashboard on screen: two KPI boxes + three charts."""
     k1, k2 = st.columns(2)
     with k1:
-        kpi_card("Efficiency", f"{d['total_effi']:.1f}%" if d["total_effi"] is not None else "–",
-                 PALETTE["green"], PALETTE["teal"])
+        kpi_card("Efficiency", f"{d['total_effi']:.1f}%" if d["total_effi"] is not None else "–", *DASH_EFF_BOX)
     with k2:
-        kpi_card("Total Loss Minutes", f"{d['total_loss']:,.0f}" if d["has_data"] else "–",
-                 PALETTE["rose"], "#e67e22")
-    section_header("Line-wise Loss Minutes & Efficiency", PALETTE["amber"], "📶")
+        kpi_card("Total Loss Minutes", f"{d['total_loss']:,.0f}" if d["has_data"] else "–", *DASH_LOSS_BOX)
+    section_header("Line-wise Loss Minutes & Efficiency", DASH_NAVY, "📉")
     st.plotly_chart(fig_dash_lines(d), use_container_width=True, key=f"dash_{side}_lines")
-    section_header("Top 5 Loss Time Reasons", PALETTE["plum"], "🏆")
+    section_header("Top 5 Loss Time Reasons", DASH_REASON_COLORS[LINE_MGMT_LOSS], "⚠️")
     st.plotly_chart(fig_dash_top5(d), use_container_width=True, key=f"dash_{side}_top5")
-    section_header("Lost Minutes Pareto Chart", PALETTE["rose"], "📊")
+    section_header("Lost Minutes Pareto Chart", DASH_NAVY, "📊")
     st.plotly_chart(fig_dash_pareto(d), use_container_width=True, key=f"dash_{side}_pareto")
 
 
@@ -1172,9 +1202,9 @@ def render_dashboard_png(unit, left, left_label, right, right_label):
     import matplotlib.pyplot as plt
     from matplotlib.patches import FancyBboxPatch, Rectangle
 
-    NAVY, AMBER, GREEN, PLUM, SKY, ROSE, TEAL = (PALETTE[k] for k in ("navy", "amber", "green", "plum", "sky", "rose", "teal"))
+    NAVY = DASH_NAVY
     fig = plt.figure(figsize=(16, 21), dpi=120, facecolor="white")
-    fig.add_artist(Rectangle((0, 0.955), 1, 0.045, transform=fig.transFigure, color=NAVY))
+    fig.add_artist(Rectangle((0, 0.955), 1, 0.045, transform=fig.transFigure, color=DASH_BANNER[0]))
     fig.text(0.5, 0.9775, "Sewing lost minutes dashboard", ha="center", va="center", color="white", fontsize=28, fontweight="bold")
     fig.text(0.985, 0.9775, f"Unit: {unit}", ha="right", va="center", color="white", fontsize=13)
 
@@ -1182,8 +1212,8 @@ def render_dashboard_png(unit, left, left_label, right, right_label):
     W = 0.43
     for x0, d, label in cols:
         fig.text(x0 + W / 2, 0.932, label, ha="center", va="center", fontsize=17, fontweight="bold", color=NAVY)
-        boxes = [("Efficiency", f"{d['total_effi']:.1f}%" if d["total_effi"] is not None else "–", GREEN),
-                 ("Total Loss Minutes", f"{d['total_loss']:,.0f}" if d["has_data"] else "–", ROSE)]
+        boxes = [("Efficiency", f"{d['total_effi']:.1f}%" if d["total_effi"] is not None else "–", DASH_EFF_BOX[0]),
+                 ("Total Loss Minutes", f"{d['total_loss']:,.0f}" if d["has_data"] else "–", DASH_LOSS_BOX[0])]
         for i, (lab, val, colr) in enumerate(boxes):
             bx = x0 + i * (W / 2 + 0.005)
             fig.add_artist(FancyBboxPatch((bx, 0.868), W / 2 - 0.005, 0.045, boxstyle="round,pad=0,rounding_size=0.008",
@@ -1196,32 +1226,32 @@ def render_dashboard_png(unit, left, left_label, right, right_label):
             fig.add_artist(plt.Line2D([x0, x0 + W], [y - 0.002, y - 0.002], transform=fig.transFigure, color=colr, lw=1.5))
 
         # 1) loss minutes + efficiency by line
-        title(0.838, "Line-wise Loss Minutes & Efficiency", AMBER)
+        title(0.838, "Line-wise Loss Minutes & Efficiency", NAVY)
         ax = fig.add_axes([x0, 0.665, W, 0.158])
         x = d["lines"] + ["Total"]; bars = d["loss"] + [d["total_loss"]]; eff = d["effi"] + [d["total_effi"]]
         mx = max(bars) if bars and max(bars) > 0 else 1
-        ax.bar(range(len(x)), bars, color=AMBER, width=0.55)
+        ax.bar(range(len(x)), bars, color=loss_bar_colors(bars), width=0.55)
         for i, v in enumerate(bars):
             ax.text(i, v + mx * 0.03, f"{v:,.0f}", ha="center", va="bottom", fontsize=10, fontweight="bold")
         ax.set_ylim(0, mx * 2.6); ax.set_xlim(-0.6, len(x) - 0.4)
         ax2 = ax.twinx()
         pts = [(i, v) for i, v in enumerate(eff) if v is not None]
         if pts:
-            ax2.plot([p[0] for p in pts], [p[1] for p in pts], color=GREEN, lw=2.8, marker="o", ms=6)
+            ax2.plot([p[0] for p in pts], [p[1] for p in pts], color=NAVY, lw=2.8, marker="o", ms=7, mfc=NAVY, mec="white", mew=1.5)
             for i, v in pts:
-                ax2.text(i, v + 5, f"{v:.1f}%", ha="center", va="bottom", fontsize=10, fontweight="bold", color="#1b6e45")
+                ax2.text(i, v + 5, f"{v:.1f}%", ha="center", va="bottom", fontsize=10, fontweight="bold", color=NAVY)
         ax2.set_ylim(-60, 108); ax2.axis("off")
         ax.set_xticks(range(len(x))); ax.set_xticklabels([t.replace("Line # ", "L") if len(x) > 9 else t for t in x], fontsize=10)
         ax.set_yticks([]); [ax.spines[s].set_visible(False) for s in ("top", "right", "left")]
-        ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=AMBER), plt.Line2D([0], [0], color=GREEN, marker="o")],
+        ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color="#e8944a"), plt.Line2D([0], [0], color=NAVY, marker="o")],
                   labels=["Loss minutes", "Efficiency %"], loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, frameon=False, fontsize=10)
 
         # 2) top 5 reasons
-        title(0.605, "Top 5 Loss Time Reasons", PLUM)
+        title(0.605, "Top 5 Loss Time Reasons", DASH_REASON_COLORS[LINE_MGMT_LOSS])
         ax = fig.add_axes([x0 + 0.13, 0.43, W - 0.13, 0.15])
         t5 = d["cats"].head(5)
         ypos = list(range(len(t5)))[::-1]
-        ax.barh(ypos, t5["minutes"], color=PLUM, height=0.55)
+        ax.barh(ypos, t5["minutes"], color=reason_colors(t5["category"]), height=0.55)
         m5 = float(t5["minutes"].max()) if len(t5) and t5["minutes"].max() > 0 else 1
         for y, p, m in zip(ypos, t5["pct"], t5["minutes"]):
             ax.text(m + m5 * 0.02, y, f"{p:.1f}%, {m:,.0f}", va="center", fontsize=10, fontweight="bold")
@@ -1229,10 +1259,10 @@ def render_dashboard_png(unit, left, left_label, right, right_label):
         ax.set_xticks([]); [ax.spines[s].set_visible(False) for s in ("top", "right", "bottom")]
 
         # 3) pareto
-        title(0.395, "Lost Minutes Pareto Chart", ROSE)
+        title(0.395, "Lost Minutes Pareto Chart", NAVY)
         ax = fig.add_axes([x0 + 0.03, 0.105, W - 0.07, 0.255])
         c = d["cats"]
-        ax.bar(range(len(c)), c["minutes"], color=SKY, width=0.6)
+        ax.bar(range(len(c)), c["minutes"], color=reason_colors(c["category"]), width=0.6)
         mp = float(c["minutes"].max()) if len(c) and c["minutes"].max() > 0 else 1
         for i, v in enumerate(c["minutes"]):
             ax.text(i, v + mp * 0.015, f"{v:,.0f}", ha="center", va="bottom", fontsize=9)
@@ -1241,7 +1271,7 @@ def render_dashboard_png(unit, left, left_label, right, right_label):
         ax.tick_params(axis="y", labelsize=9); [ax.spines[s].set_visible(False) for s in ("top",)]
         ax.set_ylabel("Minutes", fontsize=10)
         ax2 = ax.twinx()
-        ax2.plot(range(len(c)), c["cum"], color=ROSE, lw=2.4, marker="o", ms=5)
+        ax2.plot(range(len(c)), c["cum"], color=NAVY, lw=2.4, marker="o", ms=5, mfc=NAVY, mec="white", mew=1.2)
         ax2.set_ylim(0, 100); ax2.set_yticks([0, 20, 40, 60, 80, 100]); ax2.set_yticklabels([f"{t}%" for t in (0, 20, 40, 60, 80, 100)], fontsize=9)
         ax2.spines["top"].set_visible(False)
 
@@ -1923,7 +1953,7 @@ with tab_prod:
         mm = compute_metrics(dm.merge(exp_all, on=["entry_date", "line"], how="left"))
 
         st.markdown(
-            f"<div style='background:linear-gradient(135deg,{PALETTE['navy']},{PALETTE['teal']});color:#fff;"
+            f"<div style='background:linear-gradient(135deg,{DASH_BANNER[0]},{DASH_BANNER[1]});color:#fff;"
             "text-align:center;font-size:26px;font-weight:800;padding:12px 8px;border-radius:12px;"
             "margin-bottom:10px;'>Sewing lost minutes dashboard</div>",
             unsafe_allow_html=True,
