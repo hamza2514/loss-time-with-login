@@ -61,6 +61,9 @@ CATEGORIES = [
     "Line Discipline",
     "HR Issue",
     "Plan Change Issues",
+    "Hanger Issues",
+    "Making FTL Pcs",
+    "Making Re-cuts Pcs",
     "Other",
 ]
 
@@ -239,6 +242,9 @@ CREATE TABLE IF NOT EXISTS daily_report (unit TEXT NOT NULL, entry_date TEXT NOT
     sam REAL, wip REAL, workstations REAL, ot_mts REAL, achieved_target REAL, remarks TEXT, recorded_by TEXT, updated_at TEXT,
     PRIMARY KEY (unit, entry_date, line));
 ALTER TABLE daily_report ADD COLUMN IF NOT EXISTS planned_eff REAL;
+CREATE TABLE IF NOT EXISTS monthly_capacity (unit TEXT NOT NULL, month TEXT NOT NULL, unit_capacity REAL,
+    cap_single_contract REAL, cap_single REAL, cap_hanger REAL, cap_moduler REAL, cap_double REAL,
+    updated_by TEXT, updated_at TEXT, PRIMARY KEY (unit, month));
 CREATE TABLE IF NOT EXISTS app_users (username TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'viewer', units TEXT[] NOT NULL DEFAULT '{}', active BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT);
@@ -809,7 +815,10 @@ REASON_COLS = {
     "Line Discipline": ("AR", "AS", "AT"),
     "HR Issue": ("BA", "BB", "BC"),
     "Plan Change Issues": ("BD", "BE", "BF"),
-    "Other": ("BG", "BH", "BI"),
+    "Hanger Issues": ("BG", "BH", "BI"),
+    "Making FTL Pcs": ("BJ", "BK", "BL"),
+    "Making Re-cuts Pcs": ("BM", "BN", "BO"),
+    "Other": ("BP", "BQ", "BR"),
 }
 DAILY_FIELDS = ["style", "brand", "sam", "wip", "workstations", "ot_mts", "achieved_target", "planned_eff", "remarks"]
 DEFAULT_PLANNED_EFF = 75.0   # % used when Planned Eff is left blank (the sheet's old fixed 0.75)
@@ -880,7 +889,53 @@ def save_daily(unit, entry_date, rows, recorded_by):
     load_daily.clear()
 
 
-def compute_metrics(d):
+# Line capacity is fixed per month (set in Data Entry -> Daily Production) and shown in the sheet's top block.
+CAP_TYPES = [("Single (Contract)", "cap_single_contract"), ("Single", "cap_single"), ("Hanger", "cap_hanger"),
+             ("Moduler", "cap_moduler"), ("Double", "cap_double")]
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_capacity(unit):
+    conn = get_conn()
+    try:
+        df = pd.read_sql_query("SELECT * FROM monthly_capacity WHERE unit = %s ORDER BY month", conn, params=(unit,))
+    finally:
+        release_conn(conn)
+    return df
+
+
+def capacity_for(cap_df, month):
+    """-> (caps {line type: capacity}, unit-wise capacity or None, saved_for_this_month).
+    A month with nothing saved uses the latest earlier month, else the old defaults (1000/1500/2000)."""
+    caps, unit_cap, saved = {k: float(v) for k, v in LINE_CAPACITY.items()}, None, False
+    if cap_df is not None and not cap_df.empty:
+        prior = cap_df[cap_df["month"] <= month].sort_values("month")
+        if not prior.empty:
+            r = prior.iloc[-1]
+            saved = (r["month"] == month)
+            for lt, col in CAP_TYPES:
+                if pd.notna(r[col]):
+                    caps[lt] = float(r[col])
+            unit_cap = None if pd.isna(r["unit_capacity"]) else float(r["unit_capacity"])
+    return caps, unit_cap, saved
+
+
+def save_capacity(unit, month, unit_cap, caps, by):
+    now = now_pkt().isoformat(timespec="seconds")
+    db_run(
+        "INSERT INTO monthly_capacity (unit, month, unit_capacity, cap_single_contract, cap_single, cap_hanger, "
+        "cap_moduler, cap_double, updated_by, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+        "ON CONFLICT (unit, month) DO UPDATE SET unit_capacity=EXCLUDED.unit_capacity, "
+        "cap_single_contract=EXCLUDED.cap_single_contract, cap_single=EXCLUDED.cap_single, "
+        "cap_hanger=EXCLUDED.cap_hanger, cap_moduler=EXCLUDED.cap_moduler, cap_double=EXCLUDED.cap_double, "
+        "updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at",
+        (unit, month, unit_cap, caps["cap_single_contract"], caps["cap_single"], caps["cap_hanger"],
+         caps["cap_moduler"], caps["cap_double"], by, now),
+    )
+    load_capacity.clear()
+
+
+def compute_metrics(d, cap_df=None):
     """The sheet's formulas, vectorised. Input columns: line_type, sam, wip, workstations, ot_mts,
     achieved_target, explained (sum of reason Mts for that line/day).
     O = WS*480+OT | P = O*PlannedEff% | Q = Achieved*SAM | R = max(P-Q,0) | S = Q/O
@@ -894,7 +949,17 @@ def compute_metrics(d):
     o["earned"] = o["achieved_target"].fillna(0) * o["sam"].fillna(0)
     o["lost"] = (o["plan"] - o["earned"]).clip(lower=0)
     o["effi"] = (o["earned"] / o["allowed"].replace(0, np.nan)).fillna(0)
-    o["capacity"] = o["line_type"].map(LINE_CAPACITY)
+    if cap_df is not None and "entry_date" in o.columns:
+        _cm = {}
+
+        def _cap(ed, lt):
+            m = str(ed)[:7]
+            if m not in _cm:
+                _cm[m] = capacity_for(cap_df, m)[0]
+            return _cm[m].get(lt)
+        o["capacity"] = [_cap(e, t) for e, t in zip(o["entry_date"], o["line_type"])]
+    else:
+        o["capacity"] = o["line_type"].map(LINE_CAPACITY)
     o["cap8"] = o["allowed"] / o["sam"].replace(0, np.nan) * (o["planned_eff"].fillna(DEFAULT_PLANNED_EFF) / 100)
 
     def wip_status(cap, wip):
@@ -939,11 +1004,13 @@ def _clean(v):
     return v
 
 
-def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
+def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg, cap_df=None):
     """Fills the cleaned copy of the 'Sewing Lost Reasons' sheet with live Excel formulas.
-    One row per date x line (lines that have production data and/or logged losses)."""
+    One row per date x line (lines that have production data and/or logged losses).
+    Layout: title row 1, capacity block rows 3-5, headers rows 6-10, data from row 11, columns A..BV."""
     from openpyxl import load_workbook
     from openpyxl.styles.cell_style import StyleArray
+    from openpyxl.utils import get_column_letter
 
     s_iso, e_iso = start_d.isoformat(), end_d.isoformat()
     ld = loss_closed[(loss_closed["entry_date"] >= s_iso) & (loss_closed["entry_date"] <= e_iso)]
@@ -959,27 +1026,44 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
     path = SHEET_TEMPLATE if os.path.exists(SHEET_TEMPLATE) else os.path.join(os.path.dirname(os.path.abspath(__file__)), SHEET_TEMPLATE)
     wb = load_workbook(path)
     ws = wb[SHEET_NAME] if SHEET_NAME in wb.sheetnames else wb.active
-    NCOL = 62  # A..BJ
+    FIRST = 11     # first data row
+    NCOL = 74      # A..BV
 
     def style_row(r):
         return [copy(ws.cell(r, c)._style) for c in range(1, NCOL + 1)]
-    st_first, st_mid, st_second_last, st_last = style_row(6), style_row(7), style_row(11), style_row(12)
-    for row in ws.iter_rows(min_row=6, max_row=ws.max_row):
+    st_first, st_mid, st_second_last, st_last = style_row(11), style_row(12), style_row(16), style_row(17)
+    for row in ws.iter_rows(min_row=FIRST, max_row=ws.max_row):
         for cell in row:
             cell.value = None
             cell._style = StyleArray()
     for r in list(ws.row_dimensions.keys()):
-        if r >= 6:
+        if r >= FIRST:
             del ws.row_dimensions[r]
 
-    n = len(keys)
-    last_row = 5 + n
-    widths = {k: (v.width or 10) for k, v in ws.column_dimensions.items()}
-    text_cols = ["I", "W", "Z", "AC", "AF", "AI", "AL", "AO", "AR", "AU", "BA", "BD", "BG", "BJ"]
-    M_COLS = [v[1] for v in REASON_COLS.values()]
+    # title + capacity block (rows 3-4): capacity of the first month in the range
+    if s_iso[:7] == e_iso[:7]:
+        period = "of " + start_d.strftime("%B %Y")
+    else:
+        period = f"from {start_d.strftime('%d-%b-%Y')} to {end_d.strftime('%d-%b-%Y')}"
+    ws["A1"] = f"Sewing Lost Reasons and Minutes Details {unit} {period}"
+    ws["A3"] = unit
+    blk_caps, blk_unit, _saved = capacity_for(cap_df, s_iso[:7])
+    ws["F4"] = _clean(blk_unit)
+    for (lt, _col), xl in zip(CAP_TYPES, ["K", "L", "M", "N", "O"]):
+        ws[f"{xl}4"] = _clean(blk_caps[lt])
 
+    widths = {}
+    for k, v in ws.column_dimensions.items():
+        for idx in range(v.min or 1, (v.max or v.min or 1) + 1):
+            widths[get_column_letter(idx)] = v.width or 10
+    text_cols = ["I", "W", "Z", "AC", "AF", "AI", "AL", "AO", "AR", "AU", "BA", "BD", "BG", "BJ", "BM", "BP", "BS"]
+    M_COLS = [v[1] for v in REASON_COLS.values()]
+    PCT = '=IFERROR({m}{r} / INDIRECT("$O"&ROW()), 0)'    # same formula as the reference sheet
+    cap_cache = {}
+
+    n = len(keys)
     for i, (d, ln) in enumerate(keys):
-        r = 6 + i
+        r = FIRST + i
         is_last_of_day = (i == n - 1) or (keys[i + 1][0] != d)
         is_second_last = (i + 1 < n) and (keys[i + 1][0] == d) and ((i + 2 == n) or (keys[i + 2][0] != d))
         sty = st_first if i == 0 else (st_last if is_last_of_day else (st_second_last if is_second_last else st_mid))
@@ -995,14 +1079,20 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
             ws[f"{col}{r}"] = _clean(v)
 
         put("A", unit_label(unit))
-        ws[f"B{r}"] = f"=D{r}"
-        ws[f"C{r}"] = f'="WK-"&WEEKNUM(D{r})'
+        ws[f"B{r}"] = f'=TEXT(D{r},"mmm-yy")'
+        ws[f"C{r}"] = f'="WK-"&TEXT(_xlfn.ISOWEEKNUM(D{r}),"00")'
         ws[f"D{r}"] = datetime.strptime(d, "%Y-%m-%d")
         put("E", ln)
         put("F", key)
         put("G", (ltype or "").upper() or None)
-        ws[f"H{r}"] = (f'=IF(OR(G{r}="SINGLE (CONTRACT)",G{r}="SINGLE"),1000,'
-                       f'IF(OR(G{r}="HANGER",G{r}="MODULER"),1500,IF(G{r}="DOUBLE",2000,"")))')
+        # H looks the capacity up in the block above; a row from another month than the block gets that month's number
+        if d[:7] not in cap_cache:
+            cap_cache[d[:7]] = capacity_for(cap_df, d[:7])[0]
+        row_cap, blk_cap = cap_cache[d[:7]].get(ltype), blk_caps.get(ltype)
+        if ltype and row_cap is not None and blk_cap is not None and row_cap != blk_cap:
+            ws[f"H{r}"] = _clean(row_cap)
+        else:
+            ws[f"H{r}"] = f'=IFERROR(HLOOKUP(G{r},K$3:O$5,2,0),"")'
         put("I", rec.get("style"))
         put("J", rec.get("brand"))
         put("K", rec.get("sam"))
@@ -1010,15 +1100,13 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
         put("M", rec.get("workstations"))
         put("N", rec.get("ot_mts"))
         put("V", rec.get("achieved_target"))
-        put("BJ", rec.get("remarks"))
+        put("BS", rec.get("remarks"))
 
-        explained_txt = {}
         for cat, (rc, mc, pc) in REASON_COLS.items():
             if (d, ln, cat) in reasons:
                 txt, mts = reasons[(d, ln, cat)]
                 put(rc, txt or None)
                 put(mc, round(mts, 1))
-                explained_txt[rc] = txt
 
         ws_v, sam_v, ach_v = rec.get("workstations"), rec.get("sam"), rec.get("achieved_target")
         ot_v = rec.get("ot_mts")
@@ -1039,20 +1127,24 @@ def build_sewing_workbook(unit, start_d, end_d, loss_closed, daily, lines_cfg):
                 f'IF(H{r}=2000,IF(L{r}<3800,"Low WIP",IF(L{r}<4000,"Moderate WIP","WIP Maintain")),"")))'
             )
             for _cat, (rc, mc, pc) in REASON_COLS.items():
-                ws[f"{pc}{r}"] = f"={mc}{r}/O{r}"
+                ws[f"{pc}{r}"] = PCT.format(m=mc, r=r)
+            ws[f"AW{r}"] = PCT.format(m="AV", r=r)           # Line Loss block stays empty (0%)
             tot = "+".join(f"{m}{r}" for m in M_COLS)
             ws[f"AX{r}"] = f"=IF((R{r})-({tot})<0,0,(R{r})-({tot}))"
             ws[f"AY{r}"] = f'=IF(OR(K{r}=0,K{r}=""),0,IF(AX{r}/K{r}<=0,0,AX{r}/K{r}))'
-            ws[f"AZ{r}"] = f"=AX{r}/O{r}"
+            ws[f"AZ{r}"] = PCT.format(m="AX", r=r)
+            ws[f"BT{r}"] = f"=AX{r}+" + tot
+            ws[f"BU{r}"] = f"=R{r}-BT{r}"
+            ws[f"BV{r}"] = f"=P{r}/O{r}"
 
-        # row height: same 40pt wrapped text as the original, so tall enough for the longest cell
-        lines_needed = 2
+        # row height: 8pt wrapped text; tall enough for the longest cell
+        lines_needed = 3
         for col in text_cols:
             v = ws[f"{col}{r}"].value
             if isinstance(v, str) and not v.startswith("="):
-                w = widths.get(col, 40)
-                lines_needed = max(lines_needed, -(-int(len(v) * 4.6) // int(w)))
-        ws.row_dimensions[r].height = min(409, 51.375 * lines_needed)
+                w = widths.get(col, 10)
+                lines_needed = max(lines_needed, -(-len(v) // max(int(w * 1.25), 1)))
+        ws.row_dimensions[r].height = min(409, max(33.75, 11.25 * lines_needed + 2))
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -1072,7 +1164,8 @@ DASH_REASON_COLORS = {          # one fixed color per reason, same in every char
     "Line Management Loss": "#d1495b", "Line Discipline": "#edae49", "Maintenance Issue": "#00798c",
     "Cutting Delays": "#30638e", "Trim Issues / Fabric Issue": "#6a4c93", "WIP/Feeding Issues": "#2a9d8f",
     "Quality Issue": "#f4845f", "Changeover Time": "#8ab17d", "Technical Issue": "#577590",
-    "HR Issue": "#b5838d", "Plan Change Issues": "#e9c46a", "Other": "#8d99ae",
+    "HR Issue": "#b5838d", "Plan Change Issues": "#e9c46a", "Hanger Issues": "#a98467",
+    "Making FTL Pcs": "#43aa8b", "Making Re-cuts Pcs": "#9d4edd", "Other": "#8d99ae",
 }
 
 
@@ -1406,6 +1499,7 @@ if is_admin:
 # for that one unit, and ordinary reruns don't re-hit the database each time.
 df_all = load_data(active_unit)
 df_daily = load_daily(active_unit)
+cap_df = load_capacity(active_unit)
 
 # ----------------------------------------------------------------------------
 # DATA ENTRY (entry-role only)
@@ -1638,6 +1732,7 @@ if can_enter_data:
             _closed_x = df_all[df_all["status"] == "closed"]
             _xsig = (active_unit, x_start.isoformat(), x_end.isoformat(), len(df_daily),
                      str(df_daily["updated_at"].max()) if not df_daily.empty else "",
+                     str(cap_df["updated_at"].max()) if not cap_df.empty else "",
                      len(_closed_x), int(_closed_x["id"].max()) if not _closed_x.empty else 0)
             _xf = st.session_state.get("sheet_file")
             if _xf and _xf[0] == _xsig:
@@ -1646,12 +1741,14 @@ if can_enter_data:
                 else:
                     st.download_button(
                         f"⬇️ Download Sewing Lost Reasons ({fmt_ddmmyyyy(x_start.isoformat())} to {fmt_ddmmyyyy(x_end.isoformat())})",
-                        _xf[1], file_name=f"Sewing_Lost_Reasons_{unit_label(active_unit)}_{x_start.isoformat()}_to_{x_end.isoformat()}.xlsx",
+                        _xf[1], file_name=(f"Sewing_Lost_Reasons_and_Minutes_Details_{unit_label(active_unit)}_{x_start.strftime('%b-%y')}.xlsx"
+                                   if x_start.strftime("%Y-%m") == x_end.strftime("%Y-%m") else
+                                   f"Sewing_Lost_Reasons_and_Minutes_Details_{unit_label(active_unit)}_{x_start.isoformat()}_to_{x_end.isoformat()}.xlsx"),
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_sheet")
             elif st.button("Prepare Excel for these dates", key="prep_sheet"):
                 with st.spinner("Building the sheet…"):
                     st.session_state["sheet_file"] = (
-                        _xsig, build_sewing_workbook(active_unit, x_start, x_end, _closed_x, df_daily, load_lines()))
+                        _xsig, build_sewing_workbook(active_unit, x_start, x_end, _closed_x, df_daily, load_lines(), cap_df))
                 st.rerun()
 
         # ---- Daily production figures per line (Sewing Lost Reasons sheet) ----
@@ -1669,6 +1766,28 @@ if can_enter_data:
                 st.success(_dm)
             d_date = st.date_input("Report date", value=today_pkt(), format="DD-MM-YYYY", key="daily_date")
             d_iso = d_date.isoformat()
+            _cm_key = d_iso[:7]
+            _cm_caps, _cm_unit, _cm_saved = capacity_for(cap_df, _cm_key)
+            _cm_label = datetime.strptime(_cm_key + "-01", "%Y-%m-%d").strftime("%B %Y")
+            with st.expander(f"⚙️ Line Capacity for {_cm_label} — set once a month" + ("" if _cm_saved else "   ⚠️ not saved yet"),
+                             expanded=not _cm_saved):
+                st.caption("Fixed for the whole month, editable any time. Feeds Line Capacity and WIP Status here and the capacity "
+                           "block at the top of the downloaded sheet. Until you save a month, the last saved month "
+                           "(or the old defaults 1000 / 1500 / 2000) is used.")
+                _cc = st.columns(6)
+                _cap_unit = _cc[0].number_input("Unit-wise capacity", min_value=0.0, step=100.0, value=_cm_unit, format="%.0f",
+                                                key=f"capu_{active_unit}_{_cm_key}")
+                _cap_in = {}
+                for (_lt, _col), _c in zip(CAP_TYPES, _cc[1:]):
+                    _cap_in[_col] = _c.number_input(_lt, min_value=0.0, step=100.0, value=float(_cm_caps[_lt]), format="%.0f",
+                                                    key=f"cap_{active_unit}_{_cm_key}_{_col}")
+                if any(v not in (1000, 1500, 2000) for v in _cap_in.values()):
+                    st.caption("Note: WIP Status (Low / Moderate / WIP Maintain) is only worked out for line capacities of 1000, 1500 or 2000.")
+                if st.button("💾 Save Capacity", key=f"capsave_{active_unit}_{_cm_key}"):
+                    save_capacity(active_unit, _cm_key, None if _cap_unit is None else float(_cap_unit),
+                                  {k: float(v) for k, v in _cap_in.items()}, display_name)
+                    st.session_state["_daily_msg"] = f"Saved line capacity for {_cm_label}."
+                    st.rerun()
             lt_map = line_type_map(active_unit)
             saved_d = df_daily[df_daily["entry_date"] == d_iso].set_index("line")
             grid_lines = active_lines + [l for l in saved_d.index if l not in active_lines]
@@ -1758,10 +1877,11 @@ if can_enter_data:
                     "line": edited["Line"], "sam": edited["SAM"], "wip": edited["WIP"],
                     "workstations": edited["Work Stations"], "ot_mts": edited["O.T Mts"],
                     "achieved_target": edited["Achieved Target"], "planned_eff": edited["Planned Eff %"],
+                    "entry_date": d_iso,
                 })
                 pv["line_type"] = pv["line"].map(lt_map)
                 pv["explained"] = pv["line"].map(exp_day).fillna(0)
-                pm_ = compute_metrics(pv)
+                pm_ = compute_metrics(pv, cap_df)
                 show = pd.DataFrame({"Line": pm_["line"]})
                 done = pm_["complete"]
 
@@ -1950,7 +2070,7 @@ with tab_prod:
         dm = df_daily.copy()
         dm["line_type"] = dm["line"].map(lt_map_p)
         exp_all = closed_p.groupby(["entry_date", "line"])["minutes"].sum().rename("explained").reset_index()
-        mm = compute_metrics(dm.merge(exp_all, on=["entry_date", "line"], how="left"))
+        mm = compute_metrics(dm.merge(exp_all, on=["entry_date", "line"], how="left"), cap_df)
 
         st.markdown(
             f"<div style='background:linear-gradient(135deg,{DASH_BANNER[0]},{DASH_BANNER[1]});color:#fff;"
