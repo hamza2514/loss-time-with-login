@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import re
 import time
 import base64
@@ -245,6 +246,8 @@ ALTER TABLE daily_report ADD COLUMN IF NOT EXISTS planned_eff REAL;
 CREATE TABLE IF NOT EXISTS monthly_capacity (unit TEXT NOT NULL, month TEXT NOT NULL, unit_capacity REAL,
     cap_single_contract REAL, cap_single REAL, cap_hanger REAL, cap_moduler REAL, cap_double REAL,
     updated_by TEXT, updated_at TEXT, PRIMARY KEY (unit, month));
+CREATE TABLE IF NOT EXISTS loss_time_log (id SERIAL PRIMARY KEY, entry_id INTEGER, unit TEXT, action TEXT NOT NULL,
+    changed_by TEXT, changed_at TEXT NOT NULL, details TEXT);
 CREATE TABLE IF NOT EXISTS app_users (username TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'viewer', units TEXT[] NOT NULL DEFAULT '{}', active BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT);
@@ -384,6 +387,162 @@ def resolve_issue(entry_id):
     finally:
         release_conn(conn)
     load_data.clear()
+
+
+# ---- Edit / delete of recorded (closed) loss entries, with a history log in its own table ----
+EDIT_FIELDS = ["entry_date", "line", "category", "reason", "minutes_lost", "workstations_affected"]
+EDIT_LABELS = {"entry_date": "Date", "line": "Line", "category": "Category", "reason": "Reason",
+               "minutes_lost": "Minutes Lost", "workstations_affected": "Work-stations"}
+_SEL_COLS = "entry_date, line, category, reason, minutes_lost, workstations_affected, minutes"
+
+
+def _snap(row):
+    keys = EDIT_FIELDS + ["minutes"]
+    return {k: (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for k, v in zip(keys, row)}
+
+
+def update_closed_entry(entry_id, unit, new, by):
+    """Edits a closed entry; Total Minutes = Minutes Lost x Work-stations (same as a new entry). Logged."""
+    now = now_pkt().isoformat(timespec="seconds")
+    total = round(float(new["minutes_lost"]) * float(new["workstations_affected"]), 1)
+
+    def work(cur):
+        cur.execute(f"SELECT {_SEL_COLS} FROM loss_time WHERE id=%s AND status='closed' AND COALESCE(unit,%s)=%s FOR UPDATE",
+                    (entry_id, DEFAULT_UNIT, unit))
+        old = cur.fetchone()
+        if not old:
+            return False
+        cur.execute(
+            "UPDATE loss_time SET entry_date=%s, line=%s, category=%s, reason=%s, minutes_lost=%s, "
+            "workstations_affected=%s, minutes=%s WHERE id=%s",
+            (new["entry_date"], new["line"], new["category"], new["reason"], float(new["minutes_lost"]),
+             float(new["workstations_affected"]), total, entry_id))
+        det = {"old": _snap(old), "new": {**{k: new[k] for k in EDIT_FIELDS}, "minutes": total}}
+        cur.execute("INSERT INTO loss_time_log (entry_id, unit, action, changed_by, changed_at, details) "
+                    "VALUES (%s,%s,'edit',%s,%s,%s)", (entry_id, unit, by, now, json.dumps(det, default=str)))
+        return True
+    ok = _db_exec(work)
+    load_data.clear()
+    load_edit_log.clear()
+    load_edit_map.clear()
+    return ok
+
+
+def delete_closed_entry(entry_id, unit, by):
+    """Deletes a closed entry; a copy of it is kept in the history log."""
+    now = now_pkt().isoformat(timespec="seconds")
+
+    def work(cur):
+        cur.execute(f"SELECT {_SEL_COLS} FROM loss_time WHERE id=%s AND status='closed' AND COALESCE(unit,%s)=%s FOR UPDATE",
+                    (entry_id, DEFAULT_UNIT, unit))
+        old = cur.fetchone()
+        if not old:
+            return False
+        cur.execute("DELETE FROM loss_time WHERE id=%s", (entry_id,))
+        cur.execute("INSERT INTO loss_time_log (entry_id, unit, action, changed_by, changed_at, details) "
+                    "VALUES (%s,%s,'delete',%s,%s,%s)", (entry_id, unit, by, now, json.dumps({"old": _snap(old)}, default=str)))
+        return True
+    ok = _db_exec(work)
+    load_data.clear()
+    load_edit_log.clear()
+    load_edit_map.clear()
+    return ok
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_edit_log(unit):
+    return db_query("SELECT changed_at, changed_by, action, entry_id, details FROM loss_time_log "
+                    "WHERE unit=%s ORDER BY id DESC LIMIT 100", (unit,))
+
+
+def log_changes(details):
+    d = json.loads(details or "{}")
+    old, new = d.get("old", {}), d.get("new", {})
+    return [f"{EDIT_LABELS[k]}: {old.get(k)} → {new.get(k)}" for k in EDIT_FIELDS if old.get(k) != new.get(k)]
+
+
+def log_summary(action, details):
+    if action == "delete":
+        old = json.loads(details or "{}").get("old", {})
+        return (f"{old.get('entry_date')} · {old.get('line')} · {old.get('category')} · "
+                f"{old.get('reason')} · {old.get('minutes')} min")
+    return "; ".join(log_changes(details)) or "no change"
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_edit_map(unit):
+    """{record id: [(changed_at, changed_by, details), ...]} newest first - feeds the 'Last Edited' column."""
+    m = {}
+    for eid, at_, by, det in db_query("SELECT entry_id, changed_at, changed_by, details FROM loss_time_log "
+                                      "WHERE unit=%s AND action='edit' ORDER BY id DESC", (unit,)):
+        m.setdefault(eid, []).append((at_, by, det))
+    return m
+
+
+def last_edited_label(edits):
+    at_, by, _d = edits[0]
+    return f"{by} · {fmt_ddmmyyyy(str(at_)[:10])}"
+
+
+@st.dialog("🕘 Edit history", width="large")
+def edit_history_dialog(rec, edits):
+    st.markdown(f"**Record #{rec['id']}** · {fmt_ddmmyyyy(rec['entry_date'])} · {rec['line']} · {rec['category']}")
+    for at_, by, det in edits:
+        st.markdown(f"**{by}** · {fmt_ddmmyyyy(str(at_)[:10])} {str(at_)[11:16]}")
+        for ch in (log_changes(det) or ["no change"]):
+            st.markdown(f"- {ch}")
+
+
+@st.dialog("✏️ Edit loss record")
+def edit_record_dialog(rec, unit, line_choices, by):
+    rid = rec["id"]
+    st.caption(f"Record #{rid} · recorded by {rec.get('recorded_by') or '—'}")
+    lines = list(line_choices) + ([rec["line"]] if rec["line"] not in line_choices else [])
+    cats = CATEGORIES + ([rec["category"]] if rec["category"] not in CATEGORIES else [])
+    c1, c2 = st.columns(2)
+    e_date = c1.date_input("Date", value=date.fromisoformat(rec["entry_date"]), format="DD-MM-YYYY", key=f"ed_date_{rid}")
+    e_line = c2.selectbox("Line", lines, index=lines.index(rec["line"]), key=f"ed_line_{rid}")
+    e_cat = st.selectbox("Reason Category", cats, index=cats.index(rec["category"]), key=f"ed_cat_{rid}")
+    e_reason = st.text_area("Detailed Reason", value=rec.get("reason") or "", height=80, key=f"ed_reason_{rid}")
+    c3, c4 = st.columns(2)
+    e_min = c3.number_input("Minutes Lost", min_value=0.0, step=1.0, format="%g",
+                            value=float(rec["minutes_lost"] or 0), key=f"ed_min_{rid}")
+    e_ws = c4.number_input("No. of Work-stations Affected", min_value=1, step=1, format="%d",
+                           value=int(rec["workstations_affected"] or 1), key=f"ed_ws_{rid}")
+    st.markdown(f"**Total Minutes Lost** = {e_min:g} × {e_ws} = **{round(e_min * e_ws, 1):g}**")
+    b1, b2 = st.columns(2)
+    if b1.button("💾 Save changes", type="primary", use_container_width=True, key=f"ed_save_{rid}"):
+        if e_min <= 0:
+            st.error("Please enter minutes lost greater than 0.")
+        elif not e_reason.strip():
+            st.error("Please enter a detailed reason.")
+        else:
+            ok = update_closed_entry(rid, unit, {
+                "entry_date": e_date.isoformat(), "line": e_line, "category": e_cat, "reason": e_reason.strip(),
+                "minutes_lost": e_min, "workstations_affected": e_ws}, by)
+            st.session_state["_rec_msg"] = f"Record #{rid} updated." if ok else f"Record #{rid} was not found (already deleted?)."
+            st.session_state["rec_ver"] = st.session_state.get("rec_ver", 0) + 1
+            st.rerun()
+    if b2.button("Cancel", use_container_width=True, key=f"ed_cancel_{rid}"):
+        st.rerun()
+
+
+@st.dialog("🗑️ Delete loss record")
+def delete_record_dialog(rec, unit, by):
+    rid = rec["id"]
+    st.markdown(f"**#{rid}** · {fmt_ddmmyyyy(rec['entry_date'])} · {rec['line']} · {rec['category']}  \n"
+                f"{rec.get('reason') or ''}  \n**{float(rec['minutes'] or 0):g} min** lost")
+    st.warning("This permanently removes the record from all reports. It cannot be undone "
+               "(a copy is kept in the history log).")
+    sure = st.checkbox(f"Yes, delete record #{rid}", key=f"del_sure_{rid}")
+    b1, b2 = st.columns(2)
+    if b1.button("🗑️ Delete", type="primary", disabled=not sure, use_container_width=True, key=f"del_go_{rid}"):
+        ok = delete_closed_entry(rid, unit, by)
+        st.session_state["_rec_msg"] = f"Record #{rid} deleted." if ok else f"Record #{rid} was not found (already deleted?)."
+        st.session_state["rec_ver"] = st.session_state.get("rec_ver", 0) + 1
+        st.rerun()
+    if b2.button("Cancel", use_container_width=True, key=f"del_cancel_{rid}"):
+        st.rerun()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -1707,7 +1866,41 @@ if can_enter_data:
                 if len(disp_all) > SHOW_MAX:
                     st.caption(f"Showing the latest {SHOW_MAX} of {len(disp_all):,} records (use the filters above to narrow down). "
                                "The Excel / CSV downloads below contain all of them.")
-                st.dataframe(disp_all.head(SHOW_MAX), use_container_width=True, hide_index=True, height=340)
+                _rv = st.session_state.get("rec_ver", 0)
+                _rm = st.session_state.pop("_rec_msg", None)
+                if _rm:
+                    st.success(_rm)
+                shown = disp_all.head(SHOW_MAX).copy()
+                _emap = load_edit_map(active_unit)
+                shown["Last Edited"] = [last_edited_label(_emap[i]) if i in _emap else "" for i in shown["id"]]
+                _bar = st.container()
+                if can_enter_data:
+                    _tk = f"rec_tbl_{_rv}_{abs(hash((tuple(rdate), tuple(rline), tuple(rcat))))}"
+                    ev = st.dataframe(shown, use_container_width=True, hide_index=True, height=340,
+                                      on_select="rerun", selection_mode=["single-row", "single-cell"], key=_tk)
+                    _rows = ev.selection.rows if (ev and ev.selection) else []
+                    sel_rec = None
+                    if _rows and _rows[0] < len(shown):
+                        sel_rec = closed_df[closed_df["id"] == int(shown.iloc[_rows[0]]["id"])].iloc[0].to_dict()
+                    with _bar:
+                        hb1, hb2, hb3 = st.columns([8, 1.4, 1.4])
+                        hb1.caption("Tick the checkbox at the start of a row, then use **Edit** or **Delete** (top right). Click a name/date under Last Edited to see what was changed."
+                                    if sel_rec is None else f"Selected: record #{sel_rec['id']} · {sel_rec['line']} · {sel_rec['category']}")
+                        if hb2.button("✏️ Edit", disabled=sel_rec is None, use_container_width=True, key="rec_edit_btn"):
+                            edit_record_dialog(sel_rec, active_unit, all_lines, display_name)
+                        if hb3.button("🗑️ Delete", disabled=sel_rec is None, use_container_width=True, key="rec_del_btn"):
+                            delete_record_dialog(sel_rec, active_unit, display_name)
+                    # clicking a "Last Edited" cell opens that record's edit details
+                    _cells = (getattr(ev.selection, "cells", None) or []) if (ev and ev.selection) else []
+                    _csig = (_tk, int(_cells[0][0]), _cells[0][1]) if _cells else None
+                    _prev = st.session_state.get("_cell_sig")
+                    st.session_state["_cell_sig"] = _csig
+                    if _csig and _csig != _prev and _csig[2] == "Last Edited" and _csig[1] < len(shown):
+                        _rid = int(shown.iloc[_csig[1]]["id"])
+                        if _rid in _emap:
+                            edit_history_dialog(closed_df[closed_df["id"] == _rid].iloc[0].to_dict(), _emap[_rid])
+                else:
+                    st.dataframe(shown, use_container_width=True, hide_index=True, height=340)
 
                 dl1, dl2 = st.columns(2)
                 with dl1:
@@ -1717,6 +1910,18 @@ if can_enter_data:
                 with dl2:
                     st.download_button("⬇️ Download as CSV", disp_all.to_csv(index=False).encode("utf-8"),
                                         file_name="loss_time_data.csv", mime="text/csv")
+
+                with st.expander("🕘 Edit & delete history"):
+                    _log = load_edit_log(active_unit)
+                    if not _log:
+                        st.caption("No edits or deletions yet.")
+                    else:
+                        st.dataframe(pd.DataFrame({
+                            "When": [str(r[0]).replace("T", " ") for r in _log], "By": [r[1] for r in _log],
+                            "Action": [r[2].title() for r in _log], "Record #": [r[3] for r in _log],
+                            "What": [log_summary(r[2], r[4]) for r in _log]}),
+                            use_container_width=True, hide_index=True, height=260)
+                        st.caption("Latest 100 changes.")
 
         # ---- Excel export of the "Sewing Lost Reasons" sheet ----
         with sub_records:
