@@ -1432,6 +1432,65 @@ def fig_dash_pareto(d):
     return _dash_layout(fig, 380)
 
 
+# ---- Screening Report (one date: Day vs month-to-date), styled like the Excel report ----
+TARGET_EFFICIENCY = 85          # shown in the "Tageted Efficiency" box
+SCR_BLUE, SCR_GREEN, SCR_GREEN_TXT = "#2E75B6", "#00B050", "#548235"
+SCR_TITLE_BLUE, SCR_DAY_BAR, SCR_AVG_BAR, SCR_LABEL_BG = "#0070C0", "#FFC000", "#ED7D31", "#DCE6F1"
+SCR_FONT = "Calibri, Segoe UI, Arial, sans-serif"
+
+
+def scr_label(cat):
+    """Reason names exactly as in the Excel report ('... Mts'; Line Loss is 'Line Lost Mints')."""
+    if cat == LINE_MGMT_LOSS:
+        return "Line Lost Mints"
+    return f"{ {'Plan Change Issues': 'Plan Changes Issues'}.get(cat, cat) } Mts"
+
+
+def scr_axis(maxv):
+    """Axis like Excel's auto-scale: ~5 steps of a round size, with a little room after the longest bar."""
+    if maxv <= 0:
+        return 1.0, 0.2
+    raw = maxv / 5
+    step = next(s for s in (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50) if s >= raw)
+    top = np.ceil(maxv / step) * step
+    while top < maxv * 1.05:
+        top += step
+    return float(top), float(step)
+
+
+def fig_screening(d, bar_color):
+    import textwrap
+    t5 = d["cats"].head(5)
+    labels = ["<br>".join(textwrap.wrap(scr_label(c), 22)) for c in t5["category"]]
+    vals = [float(v) for v in t5["pct"]]
+    top, step = scr_axis(max(vals) if vals else 0)
+    fig = go.Figure(go.Bar(x=vals, y=labels, orientation="h", marker_color=bar_color, marker_line_width=0, width=0.4))
+    for v, lab in zip(vals, labels):
+        fig.add_annotation(x=v, y=lab, text=f"<b>{v:.2f}%</b>", showarrow=False, xanchor="left", xshift=6, yanchor="middle",
+                           bgcolor=SCR_LABEL_BG, font=dict(size=12, color="#404040", family=SCR_FONT), borderpad=3)
+    ticks = [round(i * step, 4) for i in range(int(round(top / step)) + 1)]
+    fig.update_xaxes(side="top", range=[0, top], tickvals=ticks, ticktext=[f"{t:.1f}%" for t in ticks], showgrid=False,
+                     zeroline=False, showline=True, linecolor="#D9D9D9", tickfont=dict(size=12, color="#595959", family=SCR_FONT), ticks="")
+    fig.update_yaxes(autorange="reversed", title="", showgrid=False, showline=True, linecolor="#D9D9D9",
+                     tickfont=dict(size=12, color="#262626", family=SCR_FONT), ticks="", automargin=True)
+    fig.update_layout(height=330, margin=dict(l=8, r=8, t=34, b=8), plot_bgcolor="white", paper_bgcolor="white", showlegend=False,
+                      font=dict(family=SCR_FONT))
+    return fig
+
+
+def scr_kpi(title, value, head_color, text_color):
+    return (f"<div style='width:21%;min-width:104px;max-width:215px;font-family:{SCR_FONT};text-align:center;'>"
+            f"<div style='background:{head_color};color:#fff;font-weight:700;font-size:clamp(11px,1.45vw,16px);padding:7px 4px;"
+            f"border:1.5px solid {head_color};'>{title}</div>"
+            f"<div style='background:#fff;color:{text_color};font-weight:700;font-size:clamp(13px,1.6vw,17px);padding:6px 4px;"
+            f"border:1.5px solid {head_color};border-top:none;'>{value}</div></div>")
+
+
+def scr_panel_title(text):
+    return (f"<div style='font-family:{SCR_FONT};text-align:center;font-weight:700;font-size:clamp(16px,1.9vw,22px);"
+            f"color:{SCR_TITLE_BLUE};margin:8px 0 2px 0;'>{text}</div>")
+
+
 def render_dash_side(d, side):
     """One half of the dashboard on screen: two KPI boxes + three charts."""
     k1, k2 = st.columns(2)
@@ -1651,11 +1710,12 @@ st_autorefresh(interval=30 * 60_000, key="global_refresh")  # refresh only every
 brand_header(unit=active_unit)
 st.markdown("<hr style='margin-top:2px; margin-bottom:10px;'>", unsafe_allow_html=True)
 
-_labels = (["📝 Data Entry"] if can_enter_data else []) + ["📊 Dashboard", "📈 Production Dashboard"] + (["⚙️ Admin"] if is_admin else [])
+_labels = (["📝 Data Entry"] if can_enter_data else []) + ["📊 Dashboard", "📈 Production Dashboard", "🧾 Screening Report"] + (["⚙️ Admin"] if is_admin else [])
 _tabs = iter([st.container()] if len(_labels) == 1 else st.tabs(_labels))
 tab_entry = next(_tabs) if can_enter_data else None
 tab_dashboard = next(_tabs)
 tab_prod = next(_tabs)
+tab_screen = next(_tabs)
 tab_admin = next(_tabs) if is_admin else None
 
 if is_admin:
@@ -2275,6 +2335,50 @@ with tab_dashboard:
 # ----------------------------------------------------------------------------
 # PRODUCTION DASHBOARD (everyone)
 # ----------------------------------------------------------------------------
+with tab_screen:
+    closed_s = df_all[df_all["status"] == "closed"]
+    _dates_s = sorted(set(pd.to_datetime(df_daily["entry_date"]).dt.date)) if not df_daily.empty else []
+    if not _dates_s:
+        st.info("No production data yet.")
+    else:
+        lt_map_s = line_type_map(active_unit)
+        dm_s = df_daily.copy()
+        dm_s["line_type"] = dm_s["line"].map(lt_map_s)
+        exp_s = closed_s.groupby(["entry_date", "line"])["minutes"].sum().rename("explained").reset_index()
+        mm_s = compute_metrics(dm_s.merge(exp_s, on=["entry_date", "line"], how="left"), cap_df)
+
+        _default_s = max([x for x in _dates_s if x <= today_pkt()] or [_dates_s[-1]])
+        dc, _ = st.columns([1, 3])
+        with dc:
+            sd = st.date_input("Date", value=_default_s, min_value=_dates_s[0], max_value=max(_dates_s[-1], today_pkt()),
+                               format="DD-MM-YYYY", key="scr_date")
+        d_day = dash_summary(mm_s, closed_s, sd.isoformat(), sd.isoformat(), all_lines)
+        d_avg = dash_summary(mm_s, closed_s, sd.replace(day=1).isoformat(), sd.isoformat(), all_lines)
+        ul = unit_label(active_unit)
+        pct = lambda v: f"{v:.2f}%" if v is not None else "–"
+
+        st.markdown(f"<div style='font-family:{SCR_FONT};font-size:clamp(24px,4.2vw,40px);font-weight:700;color:{SCR_TITLE_BLUE};"
+                    f"line-height:1.15;margin:4px 0 0 0;'>{ul} Screening Report {sd.strftime('%b-%Y')}</div>"
+                    f"<div style='font-family:{SCR_FONT};font-size:14px;color:{SCR_BLUE};margin:10px 0 14px 18px;'>"
+                    f"{sd.strftime('%A, %B')} {sd.day}, {sd.year}</div>"
+                    f"<div style='display:flex;justify-content:space-around;margin:0 0 18px 0;'>"
+                    + scr_kpi("Day Efficiency", pct(d_day["total_effi"]), SCR_BLUE, SCR_BLUE)
+                    + scr_kpi("Average Efficiency", pct(d_avg["total_effi"]), SCR_BLUE, SCR_BLUE)
+                    + scr_kpi("Tageted Efficiency", f"{TARGET_EFFICIENCY}%", SCR_GREEN, SCR_GREEN_TXT)
+                    + "</div>", unsafe_allow_html=True)
+
+        pl, pr = st.columns(2, gap="medium")
+        for col, d_, ttl, clr, k in ((pl, d_day, f"{ul} Day Top Five Reasons", SCR_DAY_BAR, "day"),
+                                     (pr, d_avg, f"{ul} Average Top Five Reasons", SCR_AVG_BAR, "avg")):
+            with col:
+                with st.container(border=True):
+                    st.markdown(scr_panel_title(ttl), unsafe_allow_html=True)
+                    if d_["has_data"]:
+                        st.plotly_chart(fig_screening(d_, clr), use_container_width=True, key=f"scr_{k}")
+                    else:
+                        st.info("No complete production data for this period.")
+
+
 with tab_prod:
     closed_p = df_all[df_all["status"] == "closed"]
     _all_dates = list(pd.to_datetime(closed_p["entry_date"]).dt.date) + list(pd.to_datetime(df_daily["entry_date"]).dt.date)
