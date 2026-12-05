@@ -1491,6 +1491,66 @@ def scr_panel_title(text):
             f"color:{SCR_TITLE_BLUE};margin:8px 0 2px 0;'>{text}</div>")
 
 
+def render_screening_png(unit, sd, d_day, d_avg):
+    """The Screening Report as one PNG (matplotlib, so no browser is needed on the server)."""
+    import textwrap
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    from matplotlib import font_manager as fm
+    _have = {f.name for f in fm.fontManager.ttflist}
+    plt.rcParams["font.family"] = next((f for f in ("Calibri", "Carlito", "DejaVu Sans") if f in _have), "DejaVu Sans")
+
+    fig = plt.figure(figsize=(11, 6.4), dpi=150, facecolor="white")
+
+    def box(x, y, w, h, fc, ec, lw=1.6):
+        fig.add_artist(Rectangle((x, y), w, h, transform=fig.transFigure, facecolor=fc, edgecolor=ec, linewidth=lw, zorder=-1))
+    fig.text(0.018, 0.935, f"{unit} Screening Report {sd.strftime('%b-%Y')}", fontsize=29, fontweight="bold", color=SCR_TITLE_BLUE, va="center")
+    fig.text(0.03, 0.862, f"{sd.strftime('%A, %B')} {sd.day}, {sd.year}", fontsize=12, color=SCR_BLUE, va="center")
+    pct = lambda v: f"{v:.2f}%" if v is not None else "–"
+    kpis = [("Day Efficiency", pct(d_day["total_effi"]), SCR_BLUE, SCR_BLUE),
+            ("Average Efficiency", pct(d_avg["total_effi"]), SCR_BLUE, SCR_BLUE),
+            ("Tageted Efficiency", f"{TARGET_EFFICIENCY}%", SCR_GREEN, SCR_GREEN_TXT)]
+    kw, kh = 0.19, 0.056
+    for cx, (ttl, val, hc, tc) in zip((0.17, 0.5, 0.83), kpis):
+        x0 = cx - kw / 2
+        box(x0, 0.745, kw, kh, hc, hc)
+        box(x0, 0.745 - kh, kw, kh, "white", hc)
+        fig.text(cx, 0.745 + kh / 2, ttl, ha="center", va="center", color="white", fontsize=12.5, fontweight="bold")
+        fig.text(cx, 0.745 - kh / 2, val, ha="center", va="center", color=tc, fontsize=13, fontweight="bold")
+
+    pw = 0.475
+    for x0, d, ttl, color in ((0.012, d_day, f"{unit} Day Top Five Reasons", SCR_DAY_BAR),
+                              (0.513, d_avg, f"{unit} Average Top Five Reasons", SCR_AVG_BAR)):
+        box(x0, 0.03, pw, 0.60, "white", "#BFBFBF", lw=1.2)
+        fig.text(x0 + pw / 2, 0.585, ttl, ha="center", va="center", fontsize=17, fontweight="bold", color=SCR_TITLE_BLUE)
+        ax = fig.add_axes([x0 + 0.165, 0.07, pw - 0.165 - 0.035, 0.405])
+        t5 = d["cats"].head(5) if d["has_data"] else d["cats"].head(0)
+        labels = ["\n".join(textwrap.wrap(scr_label(c), 22)) for c in t5["category"]]
+        vals = [float(v) for v in t5["pct"]]
+        top, step = scr_axis(max(vals) if vals else 0)
+        ypos = list(range(len(vals)))
+        ax.barh(ypos, vals, color=color, height=0.4)
+        for y, v in zip(ypos, vals):
+            ax.text(v + top * 0.015, y, f"{v:.2f}%", va="center", ha="left", fontsize=10.5, fontweight="bold", color="#404040",
+                    bbox=dict(boxstyle="square,pad=0.28", facecolor=SCR_LABEL_BG, edgecolor="none"))
+        ax.set_xlim(0, top); ax.set_ylim(len(vals) - 0.5, -0.5)
+        ticks = [round(i * step, 4) for i in range(int(round(top / step)) + 1)]
+        ax.set_xticks(ticks); ax.set_xticklabels([f"{t:.1f}%" for t in ticks], fontsize=10, color="#595959")
+        ax.xaxis.tick_top(); ax.tick_params(axis="both", length=0)
+        ax.set_yticks(ypos); ax.set_yticklabels(labels, fontsize=10.5, color="#262626")
+        for s in ("right", "bottom"):
+            ax.spines[s].set_visible(False)
+        for s in ("left", "top"):
+            ax.spines[s].set_color("#D9D9D9")
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
+
+
 def render_dash_side(d, side):
     """One half of the dashboard on screen: two KPI boxes + three charts."""
     k1, k2 = st.columns(2)
@@ -2348,7 +2408,7 @@ with tab_screen:
         mm_s = compute_metrics(dm_s.merge(exp_s, on=["entry_date", "line"], how="left"), cap_df)
 
         _default_s = max([x for x in _dates_s if x <= today_pkt()] or [_dates_s[-1]])
-        dc, _ = st.columns([1, 3])
+        dc, _sp, dlc = st.columns([1.2, 2.8, 1])
         with dc:
             sd = st.date_input("Date", value=_default_s, min_value=_dates_s[0], max_value=max(_dates_s[-1], today_pkt()),
                                format="DD-MM-YYYY", key="scr_date")
@@ -2356,6 +2416,15 @@ with tab_screen:
         d_avg = dash_summary(mm_s, closed_s, sd.replace(day=1).isoformat(), sd.isoformat(), all_lines)
         ul = unit_label(active_unit)
         pct = lambda v: f"{v:.2f}%" if v is not None else "–"
+        if d_day["has_data"] or d_avg["has_data"]:
+            with dlc:
+                st.markdown("<div style='height:1.65rem'></div>", unsafe_allow_html=True)
+                _png_name = f"Screening_Report_{ul}_{sd.isoformat()}.png"
+                _make_png = lambda: render_screening_png(ul, sd, d_day, d_avg)   # drawn only when the button is clicked
+                try:
+                    st.download_button("⬇️ Download PNG", _make_png, file_name=_png_name, mime="image/png", key="scr_png")
+                except Exception:
+                    st.download_button("⬇️ Download PNG", _make_png(), file_name=_png_name, mime="image/png", key="scr_png")
 
         st.markdown(f"<div style='font-family:{SCR_FONT};font-size:clamp(24px,4.2vw,40px);font-weight:700;color:{SCR_TITLE_BLUE};"
                     f"line-height:1.15;margin:4px 0 0 0;'>{ul} Screening Report {sd.strftime('%b-%Y')}</div>"
